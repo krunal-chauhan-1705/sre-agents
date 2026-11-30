@@ -122,15 +122,7 @@ def rendered_change(app: str, file_path: str, new_content: str, root=None, max_l
             after = _objects(_helm_template(chart, app, namespace))
         except ValueError as e:
             raise ValueError(f"the proposed chart does not render: {e}") from None
-    lines = []
-    for key in sorted(before.keys() | after.keys()):
-        old, new = before.get(key), after.get(key)
-        if old == new:
-            continue
-        lines += [f"~ {key}" if old and new else (f"+ {key} (new object)" if new else f"- {key} (removed)")]
-        lines += list(difflib.unified_diff(yaml.safe_dump(old or {}, sort_keys=True).splitlines(),
-                                           yaml.safe_dump(new or {}, sort_keys=True).splitlines(),
-                                           lineterm="", n=1))[2:]
+    lines = diff_objects(before, after)
     if not lines:
         raise ValueError("the change has NO EFFECT on the rendered Kubernetes objects. In the "
                          "charts/infra/* charts every value must be nested under the chart name "
@@ -138,6 +130,41 @@ def rendered_change(app: str, file_path: str, new_content: str, root=None, max_l
     if len(lines) > max_lines:
         lines = lines[:max_lines] + [f"... ({len(lines) - max_lines} more lines)"]
     return "\n".join(lines)
+
+
+WORKLOADS = ("Deployment", "StatefulSet", "DaemonSet", "CronJob", "Job")
+
+
+def _without_labels(obj: dict | None) -> dict:
+    """The object minus labels/annotations (its own and its pod template's): a chart version bump
+    rewrites `app.kubernetes.io/version` on every object, which buried the real change."""
+    o = yaml.safe_load(yaml.safe_dump(obj or {}))
+    for meta in (o.get("metadata") or {}, ((o.get("spec") or {}).get("template") or {}).get("metadata") or {}):
+        meta.pop("labels", None)
+        meta.pop("annotations", None)
+    return o
+
+
+def diff_objects(before: dict[str, dict], after: dict[str, dict]) -> list[str]:
+    """Changed objects, workloads first, each diffed without label/annotation noise; objects
+    whose only change is labels/annotations are collapsed into one summary line."""
+    order = lambda k: (k.split("/")[0] not in WORKLOADS, k)  # noqa: E731
+    lines, label_only = [], []
+    for key in sorted(before.keys() | after.keys(), key=order):
+        old, new = before.get(key), after.get(key)
+        if old == new:
+            continue
+        if old and new and _without_labels(old) == _without_labels(new):
+            label_only.append(key)
+            continue
+        lines += [f"~ {key}" if old and new else (f"+ {key} (new object)" if new else f"- {key} (removed)")]
+        lines += list(difflib.unified_diff(yaml.safe_dump(_without_labels(old), sort_keys=True).splitlines(),
+                                           yaml.safe_dump(_without_labels(new), sort_keys=True).splitlines(),
+                                           lineterm="", n=1))[2:]
+    if label_only:
+        lines.append(f"~ labels/annotations only on {len(label_only)} objects: {', '.join(label_only[:6])}"
+                     + (" ..." if len(label_only) > 6 else ""))
+    return lines
 
 
 def check_fix(app: str, file_path: str, new_content: str, root=None) -> str:

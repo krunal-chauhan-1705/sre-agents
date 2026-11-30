@@ -458,3 +458,22 @@ def test_render_alert_names_the_argocd_application():
                                      "namespace": "argocd", "application": "prometheus", "severity": "warning"},
                                      "annotations": {"summary": "ArgoCD cannot sync application prometheus"}}]})
     assert "ArgoCDSyncFailing [firing] prometheus since" in text
+
+
+def test_rendered_change_puts_workloads_first_and_collapses_label_noise():
+    def obj(kind, name, version, image=None):
+        o = {"kind": kind, "metadata": {"name": name, "labels": {"app.kubernetes.io/version": version}}}
+        if image:
+            o["spec"] = {"template": {"metadata": {"labels": {"app.kubernetes.io/version": version}},
+                                      "spec": {"containers": [{"name": "loki", "image": image}]}}}
+        return o
+    before = {f"ConfigMap/c{i}": obj("ConfigMap", f"c{i}", "3.6.80") for i in range(8)}
+    before["StatefulSet/loki"] = obj("StatefulSet", "loki", "3.6.80", "grafana/loki:3.6.80")
+    after = {f"ConfigMap/c{i}": obj("ConfigMap", f"c{i}", "3.6.8") for i in range(8)}
+    after["StatefulSet/loki"] = obj("StatefulSet", "loki", "3.6.8", "grafana/loki:3.6.8")
+    lines = tools.diff_objects(before, after)
+    assert lines[0] == "~ StatefulSet/loki"                       # the workload leads
+    assert any("+" in l and "grafana/loki:3.6.8" in l for l in lines[:6])
+    assert not any("app.kubernetes.io/version" in l for l in lines)  # no label diff lines
+    assert lines[-1].startswith("~ labels/annotations only on 8 objects") and lines[-1].endswith("...")
+    assert len(lines) < 10
