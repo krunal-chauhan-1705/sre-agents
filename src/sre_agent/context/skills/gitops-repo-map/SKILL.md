@@ -1,47 +1,51 @@
 ---
 name: gitops-repo-map
-description: Map a workload or alert to its ArgoCD Application, Helm chart, values file and exact key paths in the sre-gitops repo (/gitops/), for apps and the o11y stack. Use when you need to know where a setting lives.
+description: How to find, live in the sre-gitops checkout (/gitops/), which ArgoCD app, Helm chart, values file and key path control a workload, and where a value's known-good setting comes from. Nothing is listed here: you discover it. Use before reading or changing any chart value.
 ---
 
-# sre-gitops layout (read-only under /gitops/)
+# Find where a setting lives (discover, never assume)
 
-Paths below are relative to the repo root: prefix them with `/gitops/` to read them.
+This skill lists no workloads, keys or values on purpose: they change, and a remembered value
+is a guess. Every answer comes from the repo, git history or the chart itself.
 
-Every chart has one ArgoCD Application `apps/<chart>.yaml` with the same name as its release.
+## 1. Workload -> ArgoCD app -> chart
 
-| Workload (ns) | Chart (= `app` for fix-agent) | Values file | Fixable |
-|---|---|---|---|
-| pulsar (default) | `pulsar` | `charts/apps/pulsar/values.yaml` | yes |
-| voyager (default) | `voyager` | `charts/apps/voyager/values.yaml` | yes |
-| grafana (o11y) | `grafana` | `charts/infra/grafana/values.yaml` | yes |
-| loki-0 + loki-sc-rules sidecar (o11y) | `loki` | `charts/infra/loki/values.yaml`, rule in `charts/infra/loki/templates/app-error-rule.yaml` | yes |
-| prometheus-server, prometheus-alertmanager, kube-state-metrics, node-exporter (o11y) | `prometheus` | `charts/infra/prometheus/values.yaml` | yes |
-| fluent-bit DaemonSet (o11y) | `fluent-bit` | `charts/infra/fluent-bit/values.yaml` | yes |
-| loadgen (default) | `loadgen` | `charts/apps/loadgen/values.yaml` | no |
-| mcp-grafana, mcp-kubernetes (o11y), sre-agent (sre-agent) | - | - | **never**: your own tools |
+- `ls /gitops/apps/`: one ArgoCD Application per chart. Read the one for your workload:
+  `spec.source.path` is the chart directory, `spec.destination.namespace` the namespace,
+  `spec.source.helm.releaseName` the release. Pods and Deployments are named after the release
+  (`<release>-...`), so match the alert's namespace + workload name to an app.
+- If no app matches, the workload is not managed from this repo: say so, no PR.
 
-## Values that matter (pulsar and voyager)
+## 2. What kind of chart it is: read `<chart dir>/Chart.yaml`
 
-| Key | Rendered as | Known-good value |
-|---|---|---|
-| `image.tag` | container image `pulsar:<tag>` / `voyager:<tag>` (local images only) | `latest` |
-| `resources.requests.memory` / `resources.limits.memory` | container resources | `64Mi` / `128Mi` |
-| `faultInjection.failEvery` (pulsar) | env `PULSE_FAIL_EVERY`: every Nth `/pulsar/pulse` call raises a 500 | `0` (off) |
-| `pulsar.serviceUrl` (voyager) | env `PULSAR_URL` | `http://pulsar:5001` |
-| `replicaCount` | Deployment replicas | `1` |
+- **No `dependencies`**: our own chart. `values.yaml` holds every setting and its current
+  value; `templates/` shows how a value renders (grep the key to see where it ends up, e.g. as
+  an env var or a container field).
+- **`dependencies`**: a wrapper around an upstream chart. Every setting sits under the
+  dependency's name (or `alias`) in the wrapper's `values.yaml`; a key without that prefix is
+  silently ignored by Helm. Upstream keys and defaults: `chart_values(<app>, "<path>")`.
 
-## o11y charts: values are nested under the subchart key
+## 3. Find the key path
 
-The infra charts wrap an upstream chart, so every value sits under its name. A key without
-that prefix is silently ignored by Helm (the fix would merge but change nothing).
+1. `grep` the current values file for the setting (e.g. `memory`, `image`, `tag`, the name
+   in the error message).
+2. Not there: `chart_values(<app>, "<path>")` lists the upstream keys and defaults and tells you
+   the full path to set in the wrapper (nested subcharts included). Start with an empty path
+   to see the top-level keys if you don't know where it lives.
+3. `validate_fix` is the final check: `NO EFFECT` means the path is wrong.
 
-| Chart | Key path (known-good) |
-|---|---|
-| grafana | `grafana.resources.limits.memory` (`256Mi`), `grafana.resources.requests.memory` (`128Mi`), `grafana.persistence.size` (`2Gi`), `grafana.datasources."datasources.yaml"` (Prometheus `aftds3eabe7eoa`, Loki `afsy81ikodqm8d`) |
-| loki | `loki.singleBinary.resources.limits.memory` (`768Mi`), `loki.singleBinary.persistence.size` (`4Gi`), `loki.loki.rulerConfig.alertmanager_url` (`http://prometheus-alertmanager.o11y.svc.cluster.local:9093`), `loki.deploymentMode` (`SingleBinary`; read/write/backend replicas `0`) |
-| prometheus | `prometheus.server.resources.limits.memory` (`768Mi`), `prometheus.server.retention` (`3d`), `prometheus.alertmanager.resources.limits.memory` (`128Mi`), `prometheus.alertmanager.config` (receivers + route), `prometheus.serverFiles."alerting_rules.yml"`, `prometheus.kube-state-metrics.resources` |
-| fluent-bit | `fluent-bit.resources.limits.memory` (`128Mi`), `fluent-bit.config.outputs` (Host `loki.o11y.svc.cluster.local`, Port `3100`) |
+## 4. Where a value comes from (state the source in the PR)
 
-Upstream defaults live in the vendored `charts/infra/<chart>/charts/*.tgz`, which you can't
-read: if a key isn't in the wrapper's values.yaml, say so instead of guessing its default.
-Only change charts through `fix-agent`.
+In this order, never from memory:
+1. **The causing commit's old value**: `recent_changes(<app>)` diff, the `-` line.
+2. **The current file** at `/gitops/<chart dir>/values.yaml`.
+3. **The upstream default**: `chart_values`.
+4. **A measured need**: e.g. a memory limit sized from the last hours of usage in Prometheus
+   (`max_over_time` of working set) with headroom. Say it is a judgement, not a restore.
+
+If none applies, do not propose a value: explain what a human must decide.
+
+## 5. Fixable or not
+
+Fixable charts are exactly the `app` values that `validate_fix` and `propose_fix_pr` accept.
+The agent's own runtime (namespace `sre-agent`, `mcp-grafana`) is never fixed by you.

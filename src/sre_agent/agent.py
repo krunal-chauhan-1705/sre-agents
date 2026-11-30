@@ -22,7 +22,7 @@ from langgraph_sdk.runtime import ServerRuntime
 from pydantic import BaseModel, Field
 
 from sre_agent.mcp import load_tools
-from sre_agent.tools import GITOPS_DIR, describe_fix, propose_fix_pr, recent_changes, validate_fix_tool
+from sre_agent.tools import GITOPS_DIR, chart_values, describe_fix, propose_fix_pr, recent_changes, validate_fix_tool
 
 log = logging.getLogger(__name__)
 CONTEXT_NS = ("sre_agent", "context")
@@ -163,7 +163,7 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = ()):
     readonly_repo = [FilesystemPermission(operations=["write"], paths=["/agent/**", "/gitops/**"], mode="deny")]
     return create_deep_agent(
         model=model,
-        tools=[*tools, recent_changes],
+        tools=[*tools, recent_changes, chart_values],
         system_prompt=SYSTEM_PROMPT,
         memory=["/agent/AGENTS.md"],
         skills=["/agent/skills/"],
@@ -192,7 +192,7 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = ()):
             "system_prompt": FIX_AGENT_PROMPT,
             "model": fix_model,
             "middleware": [ModelCallLimitMiddleware(run_limit=FIX_CALL_LIMIT), *fallback, ModelDeadline()],
-            "tools": [validate_fix_tool, propose_fix_pr],
+            "tools": [chart_values, validate_fix_tool, propose_fix_pr],
             "skills": ["/agent/fix-skills/"],
             # A subagent's permissions REPLACE the parent's (docs): read-only except its
             # scratch drafts (thread state). First matching rule wins.

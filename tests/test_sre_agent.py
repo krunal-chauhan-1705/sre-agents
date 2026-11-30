@@ -4,6 +4,7 @@ import json
 import shutil
 
 import pytest
+import yaml
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
@@ -477,3 +478,46 @@ def test_rendered_change_puts_workloads_first_and_collapses_label_noise():
     assert not any("app.kubernetes.io/version" in l for l in lines)  # no label diff lines
     assert lines[-1].startswith("~ labels/annotations only on 8 objects") and lines[-1].endswith("...")
     assert len(lines) < 10
+
+
+def _chart(d, name, values, deps=()):
+    d.mkdir(parents=True)
+    meta = {"apiVersion": "v2", "name": name, "version": "1.2.3"}
+    if deps:
+        meta["dependencies"] = [{"name": n, "version": "1.2.3", "repository": "file://x"} for n in deps]
+    (d / "Chart.yaml").write_text(yaml.safe_dump(meta))
+    (d / "values.yaml").write_text(yaml.safe_dump(values))
+
+
+def test_chart_values_reads_upstream_and_nested_defaults(tmp_path):
+    import shutil
+    import subprocess
+    # upstream chart "loki" with a nested subchart "cache"; vendored as a .tgz in the wrapper
+    up = tmp_path / "src/loki"
+    _chart(up, "loki", {"singleBinary": {"resources": {"limits": {"memory": "1Gi"}}}, "cache": {"enabled": False}})
+    _chart(up / "charts/cache", "cache", {"enabled": True, "resources": {"limits": {"memory": "64Mi"}}})
+    wrapper = tmp_path / "repo/charts/infra/loki"
+    _chart(wrapper, "loki-wrapper", {"loki": {}}, deps=["loki"])
+    (wrapper / "charts").mkdir()
+    subprocess.run(["helm", "package", str(up), "-d", str(wrapper / "charts")], check=True, capture_output=True)
+    root = tmp_path / "repo"
+    out = tools.chart_values_text("loki", "singleBinary.resources", root=root)
+    assert "under `loki.singleBinary.resources`" in out and "memory: 1Gi" in out
+    nested = tools.chart_values_text("loki", "cache", root=root)
+    assert "under `loki.cache`" in nested and "enabled: false" in nested and "64Mi" in nested  # parent override wins
+    with pytest.raises(ValueError, match="no key 'nope'"):
+        tools.chart_values_text("loki", "nope", root=root)
+    # an app chart without dependencies: its own values are the current values
+    _chart(root / "charts/apps/pulsar", "pulsar", {"faultInjection": {"failEvery": 0}})
+    own = tools.chart_values_text("pulsar", "faultInjection", root=root)
+    assert "these ARE the current values" in own and "failEvery: 0" in own
+    shutil.rmtree(tmp_path)
+
+
+def test_context_has_no_hardcoded_workloads_or_values():
+    """Skills guide the flow; workloads, datasource UIDs and values are looked up live."""
+    import re
+    text = "\n".join(context_files().values())
+    for word in ("pulsar", "voyager", "loadgen", "aftds3eabe7eoa", "afsy81ikodqm8d", "5001", "5050"):
+        assert word not in text, word
+    assert not re.search(r"\b\d+(Mi|Gi)\b", text), re.search(r"\b\d+(Mi|Gi)\b", text)

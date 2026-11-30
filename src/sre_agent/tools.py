@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
@@ -280,6 +281,110 @@ async def add_reviewers(gh: httpx.AsyncClient, pr: dict) -> str:
         r = await gh.post(f"/pulls/{pr['number']}/requested_reviewers", json={"reviewers": reviewers})
         notes.append("review requested " + ",".join(reviewers) if r.is_success else f"review request failed {r.status_code}")
     return " (" + "; ".join(notes) + ")"
+
+
+def _show_values(chart: Path) -> dict:
+    """`helm show values` of a local chart dir or .tgz: offline, fixed argv, bounded time."""
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": str(chart.parent)}
+    r = subprocess.run(["helm", "show", "values", str(chart)], capture_output=True, text=True, timeout=30, env=env)
+    if r.returncode != 0:
+        raise ValueError(r.stderr.strip()[-500:] or "helm show values failed")
+    return yaml.safe_load(r.stdout) or {}
+
+
+def _merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = _merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def _vendored(charts_dir: Path, name: str) -> Path | None:
+    """A dependency vendored under charts/: an unpacked dir or a <name>-<version>.tgz."""
+    if (charts_dir / name / "Chart.yaml").is_file():
+        return charts_dir / name
+    return next(iter(sorted(charts_dir.glob(f"{name}-*.tgz"))), None)
+
+
+def _walk(values, keys: list[str]):
+    """Follow a dotted path; a key may itself contain dots (e.g. "datasources.yaml")."""
+    node, i, seen = values, 0, []
+    while i < len(keys):
+        if not isinstance(node, dict):
+            raise ValueError(f"{'.'.join(seen)} is a {type(node).__name__}, not a map")
+        for j in range(len(keys), i, -1):
+            k = ".".join(keys[i:j])
+            if k in node:
+                node, i = node[k], j
+                seen.append(k)
+                break
+        else:
+            near = ", ".join(sorted(map(str, node))[:40])
+            raise ValueError(f"no key {keys[i]!r} under {'.'.join(seen) or 'the top level'}; keys there: {near}")
+    return node
+
+
+def chart_values_text(app: str, path: str = "", root=None, max_lines: int = 120) -> str:
+    root = root or GITOPS_DIR
+    chart_dir = root / CHART_DIRS[app]
+    meta = yaml.safe_load((chart_dir / "Chart.yaml").read_text()) or {}
+    deps = meta.get("dependencies") or []
+    keys = [k for k in path.split(".") if k] if path else []
+    if not deps:  # our own chart (apps): its values.yaml IS the default
+        values, prefix, source = _show_values(chart_dir), "", f"{meta.get('name', app)} (this repo)"
+    else:
+        dep = deps[0]
+        name = dep.get("alias") or dep["name"]
+        vendored = _vendored(chart_dir / "charts", dep["name"])
+        if vendored is None:
+            raise ValueError(f"dependency {dep['name']} is not vendored under {CHART_DIRS[app]}/charts/")
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = vendored
+            if vendored.suffix == ".tgz":
+                with tarfile.open(vendored) as tf:
+                    tf.extractall(tmp, filter="data")
+                sub = next(Path(tmp).iterdir())
+            values, prefix = _show_values(sub), name
+            source = f"{dep['name']} {dep.get('version', '')} (vendored upstream chart)"
+            # a nested subchart (e.g. prometheus -> alertmanager): its own defaults, overridden by
+            # what the parent chart sets for it (Helm's merge order)
+            if keys and (nested := _vendored(sub / "charts", keys[0])):
+                nested_dir = nested
+                if nested.suffix == ".tgz":
+                    with tarfile.open(nested) as tf:
+                        tf.extractall(Path(tmp) / "nested", filter="data")
+                    nested_dir = next((Path(tmp) / "nested").iterdir())
+                values = _merge(_show_values(nested_dir), values.get(keys[0]) or {})
+                prefix = f"{name}.{keys[0]}"
+                source += f", nested subchart {keys[0]}"
+                keys = keys[1:]
+    node = _walk(values, keys)
+    where = ".".join(x for x in (prefix, ".".join(keys)) if x)
+    head = (f"Defaults of {source}. Set these in {CHART_DIRS[app]}/values.yaml under "
+            f"`{where or '(top level)'}`" + ("; the wrapper's values.yaml overrides them." if deps else
+                                             " (this chart's own values.yaml: these ARE the current values)."))
+    if isinstance(node, dict) and not keys and len(yaml.safe_dump(node).splitlines()) > max_lines:
+        body = "Top-level keys (pass one as `path` to see it): " + ", ".join(map(str, node))
+    else:
+        body = yaml.safe_dump(node, sort_keys=False).rstrip()
+        lines = body.splitlines()
+        if len(lines) > max_lines:
+            body = "\n".join(lines[:max_lines]) + f"\n... ({len(lines) - max_lines} more lines: use a longer `path`)"
+    return f"{head}\n{body}"
+
+
+@tool
+async def chart_values(app: App, path: str = "") -> str:
+    """Read-only: the DEFAULT values of a chart, read live from the chart vendored in /gitops
+    (offline `helm show values`). Use it to find a valid key path and the upstream default
+    before proposing a value that is not already set in the wrapper's values.yaml, instead of
+    guessing. `path` is a dotted key path inside the upstream chart, e.g. "singleBinary.resources"
+    (loki), "server.resources" (prometheus), "alertmanager.resources" (a nested subchart);
+    empty = list the top-level keys. The answer says where to set it in our values file."""
+    try:
+        return await asyncio.to_thread(chart_values_text, app, path)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+        return f"ERROR: {e}"
 
 
 @tool

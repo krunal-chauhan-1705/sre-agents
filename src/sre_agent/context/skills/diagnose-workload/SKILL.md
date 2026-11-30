@@ -1,89 +1,88 @@
 ---
 name: diagnose-workload
-description: Step order and ready-made queries for diagnosing an alert on a workload in namespace default or o11y (workload state from kube-state-metrics, Kubernetes events and logs from Loki, recent git changes). Use for every alert.
+description: Step order and query patterns for diagnosing any alert on a workload, node or the monitoring pipeline (workload state from kube-state-metrics, Kubernetes events and logs from Loki, recent git changes). Workloads and values are discovered live, never assumed. Use for every alert.
 ---
 
 # Diagnose a workload
 
-Everything goes through the Grafana MCP. Go in this order and stop once one root cause explains
-the alert. Prometheus: `query_prometheus`, `datasourceUid: "aftds3eabe7eoa"`, `queryType:
-"instant"`, `endTime: "now"`. Loki: `query_loki_logs`, `datasourceUid: "afsy81ikodqm8d"`.
+Everything goes through the Grafana MCP. Get the datasource UIDs once per run with
+`list_datasources` (type `prometheus` and `loki`) and pass them as `datasourceUid`.
+Prometheus: `query_prometheus`, `queryType: "instant"`, `endTime: "now"`. Loki:
+`query_loki_logs`. Go in this order and stop once one root cause explains the alert.
+Replace `<ns>`, `<pod>`, `<container>`, `<app>` with what the alert and your queries name.
 
 ## 1. Workload state (Prometheus, kube-state-metrics)
 
-Always wrap in `max by (...)`: raw series carry ~15 noise labels. Don't list metric names or
-labels first; these are known. Replace the namespace.
+Always wrap in `max by (...)`: raw series carry many noise labels.
 
 | Question | PromQL |
 |---|---|
-| Who is stuck or crashed, and why | `max by (pod,container,reason) (kube_pod_container_status_waiting_reason{namespace="o11y"} == 1) or max by (pod,container,reason) (kube_pod_container_status_last_terminated_reason{namespace="o11y"} == 1)` |
-| Restarts | `max by (pod,container) (increase(kube_pod_container_status_restarts_total{namespace="o11y"}[30m])) > 0` |
-| Running image (wrong tag?) | `max by (pod,container,image_spec) (kube_pod_container_info{namespace="o11y"})` |
-| Memory limit | `max by (pod,container) (kube_pod_container_resource_limits{namespace="o11y",resource="memory"})` |
-| Pod phase | `max by (pod,phase) (kube_pod_status_phase{namespace="o11y"} == 1)` |
-| Not ready | `max by (pod,container) (kube_pod_container_status_ready{namespace="o11y"} == 0)` |
-| Memory used vs limit (cAdvisor is per **pod** here: select by `pod`, no `container` label) | `max by (pod) (container_memory_working_set_bytes{namespace="default",pod=~"pulsar-.*"}) / max by (pod) (kube_pod_container_resource_limits{namespace="default",resource="memory",container="pulsar"})` |
-| CPU cores used (no CPU limits are set; request is 0.01) | `max by (pod) (rate(container_cpu_usage_seconds_total{namespace="default",pod=~"pulsar-.*"}[5m]))` |
-| Replicas short | `max by (deployment) (kube_deployment_spec_replicas{namespace="o11y"} - kube_deployment_status_replicas_available{namespace="o11y"}) > 0`; DaemonSets: `max by (daemonset) (kube_daemonset_status_number_unavailable{namespace="o11y"}) > 0` |
+| Who is stuck or crashed, and why | `max by (pod,container,reason) (kube_pod_container_status_waiting_reason{namespace="<ns>"} == 1) or max by (pod,container,reason) (kube_pod_container_status_last_terminated_reason{namespace="<ns>"} == 1)` |
+| Restarts | `max by (pod,container) (increase(kube_pod_container_status_restarts_total{namespace="<ns>"}[30m])) > 0` |
+| Running image | `max by (pod,container,image_spec) (kube_pod_container_info{namespace="<ns>"})` |
+| Requests / limits | `max by (pod,container,resource) (kube_pod_container_resource_limits{namespace="<ns>"})` (and `_requests`) |
+| Pod phase / not ready | `max by (pod,phase) (kube_pod_status_phase{namespace="<ns>"} == 1)`; `max by (pod,container) (kube_pod_container_status_ready{namespace="<ns>"} == 0)` |
+| Memory / CPU used | `max by (pod) (container_memory_working_set_bytes{namespace="<ns>",pod=~"<pod prefix>.*"})`, `max by (pod) (rate(container_cpu_usage_seconds_total{namespace="<ns>",pod=~"<pod prefix>.*"}[5m]))`. If the `container` label is empty on these cAdvisor series, select by `pod` |
+| Usage trend (before resizing anything) | `max_over_time(<the usage query>[6h:5m])` |
+| Replicas short | `max by (deployment) (kube_deployment_spec_replicas{namespace="<ns>"} - kube_deployment_status_replicas_available{namespace="<ns>"}) > 0`; DaemonSets: `kube_daemonset_status_number_unavailable` |
+| What runs in a namespace | `count by (pod) (kube_pod_info{namespace="<ns>"})` |
 
-The first query is usually enough: `ImagePullBackOff`, `CreateContainerConfigError`,
-`CrashLoopBackOff`, `OOMKilled` name the failure class. Waiting series only exist while a
-container is waiting, so an empty result means none is.
+The first query usually names the failure class (`ImagePullBackOff`, `CreateContainerConfigError`,
+`CrashLoopBackOff`, `OOMKilled`). Waiting series only exist while a container is waiting.
 
 ## 2. Events (Loki, `job="k8s-events"`)
 
-Events carry the exact error text: `secret "x" not found`, `manifest unknown`, probe failures,
-failed scheduling, OOM kills. Warnings for the namespace, newest first, at most 20:
+Events carry the exact error text (missing Secret, image not found, probe failures, failed
+scheduling, OOM kills). Warnings for the namespace, at most 20:
 
-`{job="k8s-events", involvedObject_namespace="o11y", type="Warning"} | json | line_format "{{.lastTimestamp}} {{.involvedObject_kind}}/{{.involvedObject_name}} {{.reason}} x{{.count}}: {{.message}}"`
+`{job="k8s-events", involvedObject_namespace="<ns>", type="Warning"} | json | line_format "{{.lastTimestamp}} {{.involvedObject_kind}}/{{.involvedObject_name}} {{.reason}} x{{.count}}: {{.message}}"`
 
-Narrow with `|= "<pod or deployment name>"`. ArgoCD's sync events are in namespace `argocd`
-(`involvedObject_kind="Application"`): they show when a commit reached the cluster.
-If fluent-bit or Loki is the broken component, there are no new events: skip to step 4.
+Narrow with `|= "<pod or object name>"`. ArgoCD events are in namespace `argocd`
+(`involvedObject_kind="Application"`). If fluent-bit or Loki is the broken component, there
+are no new events: skip to step 4.
 
 ## 3. Logs (Loki, `job="fluentbit"`)
 
 Follow `loki-queries`: count errors first, then at most 20 lines of the one container that
-matters. Skip for config/image failures where the container never started (no logs exist).
+matters. Skip for config/image failures where the container never started.
 
-## 4. What changed
+## 4. What changed, and where the setting lives
 
-`recent_changes(<chart>)` lists the commits to that chart's directory with diffs. A commit
-shortly before the alert's `startsAt` that changes a related value is the prime suspect. The
-diff also gives the previous, working value (e.g. the old Secret name or image tag). Read the
-current values file (paths in `gitops-repo-map`).
+`recent_changes(<app>)` lists recent commits to that chart with diffs; a commit shortly before
+the alert's `startsAt` that changes a related value is the prime suspect, and its `-` line is
+the previous value. Use `gitops-repo-map` to find the chart for a workload and the key path,
+and `chart_values` for keys/defaults that are not in our values file.
 
-## Cluster, node and event alerts
+## Cluster, node, pipeline and event alerts
 
 | Alert | First query |
 |---|---|
-| `NodeMemoryHigh` / `NodeCPUHigh` | top consumers: `topk(5, max by (namespace,pod) (container_memory_working_set_bytes{pod!=""}))` or `topk(5, max by (namespace,pod) (rate(container_cpu_usage_seconds_total{pod!=""}[5m])))` |
-| `NodeDiskSpaceLow` / `NodeDiskFillingIn6h` | `min by (mountpoint) (node_filesystem_avail_bytes{fstype="ext4"} / node_filesystem_size_bytes{fstype="ext4"})`. On minikube the usual cause is old container images (`docker image prune` / `minikube image rm`): a human action, never a PR |
-| `NodeNotReady`, `NodePressure`, `NodeUnschedulable` | `max by (condition,status) (kube_node_status_condition == 1)`, then node events: `{job="k8s-events", involvedObject_kind="Node"}` |
-| `KubeWarningEvents` | the alert's `reason` and `namespace`: list those events (step 2) with `reason="<reason>"` |
-| `PodProbeFailures` / `PodNotReady` | probe events in the namespace (`reason="Unhealthy"`): which pod, liveness or readiness, timeout or HTTP error |
-| `ArgoCDSyncFailing` (a commit never reached the cluster: the live app still runs the old version) | the sync error from the ArgoCD controller logs: `{kubernetes_namespace_name="argocd", kubernetes_container_name="application-controller"} \|= "application=<app>" \|~ "Sync operation to .* failed" \| json log="log" \| line_format "{{.log}}"`. The message is the Kubernetes API's rejection (e.g. `requests ... must be less than or equal to memory limit`, `field is immutable`, a bad image or schema). Then `recent_changes(<app>)`: the commit named in the message is the cause; the fix restores a valid value in that chart. ArgoCD application name = chart name |
-| `ArgoCDAppProblem` | `{job="k8s-events", involvedObject_kind="Application"} \|= "<app>"`: the last health/sync messages, then `recent_changes` for that chart |
-| `TargetDown`, `KubeStateMetricsMissing`, `PrometheusRuleFailures` | the monitoring pipeline is the broken component: say which alerts are blind until it is back |
-| `PersistentVolumeClaimPending` / `PersistentVolumeFailed` | events for the PVC (`involvedObject_kind="PersistentVolumeClaim"`): storage class, provisioning errors |
-| `StatefulSetReplicasMismatch`, `DaemonSetUnavailable`, `DeploymentRolloutStuck`, `PodFailedOrEvicted`, `JobFailed` | step 1 state queries for that namespace, then step 2 events |
+| `NodeMemoryHigh` / `NodeCPUHigh` | top consumers: `topk(5, max by (namespace,pod) (container_memory_working_set_bytes{pod!=""}))` / the CPU equivalent with `rate(...[5m])` |
+| `NodeDiskSpaceLow` / `NodeDiskFillingIn6h` | `min by (mountpoint) (node_filesystem_avail_bytes / node_filesystem_size_bytes)` on real filesystems; usually old images or logs: a human action, never a PR |
+| `NodeNotReady`, `NodePressure`, `NodeUnschedulable` | `max by (condition,status) (kube_node_status_condition == 1)`, then `{job="k8s-events", involvedObject_kind="Node"}` |
+| `KubeWarningEvents` / `KubeInfoEvents` | events (step 2) with the alert's `reason` and `namespace` |
+| `PodProbeFailures` / `PodNotReady` | `reason="Unhealthy"` events: which pod, liveness or readiness, timeout or HTTP error |
+| `ArgoCDSyncFailing` (a commit never deployed; the live app runs the old version) | the sync error in the controller logs: `{kubernetes_namespace_name="argocd", kubernetes_container_name="application-controller"} \|= "application=<app>" \|~ "Sync operation to .* failed\|Retrying operation" \| json log="log" \| line_format "{{.log}}"`; the message is the API's rejection. Then `recent_changes(<app>)` (ArgoCD app name = chart name) |
+| `ArgoCDAppProblem` | `{job="k8s-events", involvedObject_kind="Application"} \|= "<app>"`: the last health messages |
+| `TargetDown`, `KubeStateMetricsMissing`, `PrometheusRuleFailures` | the monitoring pipeline is broken: say which alerts are blind until it is back |
+| PVC / PV alerts | events with `involvedObject_kind="PersistentVolumeClaim"` |
+| Replica / rollout / job alerts | step 1 for that namespace, then step 2 |
 
 ## Cross-service rule
 
-voyager returning 503 usually means **pulsar** is failing (voyager calls it on every
-journey). When the alert is about voyager, check pulsar's logs and recent changes too before
-blaming voyager.
+A service failing with 5xx because of something it calls is a symptom. Find what it calls in
+its chart (`grep -i "url\|host\|endpoint" <chart dir>/values.yaml` and its templates' env), then
+check that upstream service's state, logs and recent changes before blaming the caller. The
+chart you fix is the upstream's, not the caller's.
 
-## Typical root causes in this demo
+## Failure class -> where to look
 
-| Symptom | Look at |
+| Symptom | Look at (key path via `gitops-repo-map`, value via its section 4) |
 |---|---|
-| Tracebacks / 500s in pulsar, 503s in voyager | `faultInjection.failEvery` in pulsar values |
-| OOMKilled, CrashLoopBackOff | `resources.limits.memory` |
-| `PodMemoryNearLimit` (any pod >90% of its memory limit for 5m) | a leak or a too-tight `resources.limits.memory`; check the trend (`max_over_time(...[6h])`) before raising the limit. For a fixable chart, raising the limit is a valid PR |
-| `PodCPUHigh` (any pod >0.75 cores for 15m, info) | a traffic spike or a hot loop: logs around the start. Only the agent's own pods have CPU limits, so there is usually no value to fix |
-| ImagePullBackOff / ErrImagePull | `image.tag` vs `image_spec` (only `latest` exists for the apps) |
-| CreateContainerConfigError | a Secret/ConfigMap name in values; the event says which one is missing |
-| o11y pod OOMKilled / CrashLoopBackOff | that chart's `resources.limits.memory` (key paths in `gitops-repo-map`) |
-| o11y pod Pending | requests too high for the node, or a PVC that can't bind; the event says which |
-| Loki/Grafana/Prometheus crash right after a commit | a config value in that chart's values.yaml; its last log lines |
+| App errors / 5xx right after a commit | the value that commit changed in that app's chart (feature or fault toggles, URLs, env) |
+| OOMKilled / near memory limit | the memory limit; check the usage trend before raising it |
+| ImagePullBackOff / ErrImagePull | the image repository/tag/pull policy vs the running `image_spec` |
+| CreateContainerConfigError | a Secret/ConfigMap name; the event names the missing one |
+| Pending | requests vs node capacity, or a PVC that can't bind; the event says which |
+| ArgoCD sync rejected | the value named in the API error (e.g. requests above limits) |
+| Crash right after a commit | a config value in that chart; the container's last log lines |

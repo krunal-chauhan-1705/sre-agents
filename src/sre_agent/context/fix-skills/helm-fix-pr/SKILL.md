@@ -1,17 +1,19 @@
 ---
 name: helm-fix-pr
-description: How to write the minimal Helm values change and the PR for it with propose_fix_pr, for app charts and o11y charts. Use for every fix proposal.
+description: How to write the minimal Helm values change and the PR for it with propose_fix_pr, with every value taken from a live source (causing commit, current file, chart defaults), never from memory. Use for every fix proposal.
 ---
 
 # Propose a Helm values fix
 
-1. Read the current file: `/gitops/charts/apps/<chart>/values.yaml` for pulsar/voyager, or
-   `/gitops/charts/infra/<chart>/values.yaml` for grafana, loki, prometheus, fluent-bit.
-   In the infra charts every value is nested under the chart name (e.g. `loki:` then
-   `singleBinary:`): keep that nesting, or Helm ignores the change.
+1. Read the current file `/gitops/<chart dir>/values.yaml` (chart dir: `gitops-repo-map`
+   if the diagnosis didn't name it). If the chart wraps an upstream chart (`dependencies` in
+   its `Chart.yaml`), every value is nested under the dependency name: keep that nesting, or
+   Helm ignores the change. Unknown key path or default: `chart_values(<app>, "<path>")`.
 2. Build `new_content` = the current file with ONLY the keys the fix needs changed. Keep every
-   other line, comment and the key order identical. Restore the known-good value (see the
-   diagnosis) rather than inventing a new one.
+   other line, comment and the key order identical. Every value you write must come from a
+   live source, in this order: the causing commit's old value (`recent_changes`), the current
+   file, the upstream default (`chart_values`), or a measured need (state the numbers). Never a
+   value from memory or from an example. Name the source in the PR body (Change section).
 3. In ONE turn, write the draft to `/drafts/<chart>-<file name>` (scratch, visible to the human
    in Chat UI) and call `validate_fix` with the same arguments you will give `propose_fix_pr`.
    - `VALID`: check the rendered change is the one you intended (right object, right field).
@@ -23,11 +25,11 @@ description: How to write the minimal Helm values change and the PR for it with 
    - `INVALID ... does not render`: fix the YAML/values and validate again.
    Stop after 3 failed validations and report why instead of proposing.
 4. Call `propose_fix_pr` once with exactly the validated arguments:
-   - `app`: the chart: `pulsar`, `voyager`, `grafana`, `loki`, `prometheus` or `fluent-bit`
-   - `file_path`: e.g. `charts/apps/pulsar/values.yaml` or `charts/infra/loki/values.yaml`
+   - `app`: the chart (one of the values the tool's `app` argument accepts)
+   - `file_path`: `<chart dir>/values.yaml`
      (relative to the repo root, no `/gitops/` prefix)
    - `new_content`: the complete file
-   - `title`: `fix(<chart>): <change>`, e.g. `fix(loki): restore memory limit (128Mi -> 768Mi)`
+   - `title`: `fix(<chart>): <change> (<old> -> <new>)`
    - `body`: the template below (the tool appends the sre-agent thread id)
 5. The human sees the values diff and the rendered Kubernetes change, then may approve,
    edit or reject. If rejected, report that no PR was opened, with the
@@ -38,7 +40,7 @@ description: How to write the minimal Helm values change and the PR for it with 
 
 ```
 ## Alert
-<alertname> in namespace <default|o11y>, since <startsAt>
+<alertname> in namespace <ns>, since <startsAt>
 
 ## Root cause
 <one or two sentences>
@@ -48,10 +50,10 @@ description: How to write the minimal Helm values change and the PR for it with 
 - <suspect commit sha + message, if any>
 
 ## Change
-`<full.key.path>: <old> -> <new>` in `<file_path>`. Minimal: no other keys touched.
+`<full.key.path>: <old> -> <new>` in `<file_path>`. Value source: <causing commit / current file / chart default / measured>. Minimal: no other keys touched.
 
 ## Rendered change (helm template)
-<the object and field from validate_fix, e.g. `StatefulSet/loki` memory limit 64Mi -> 768Mi>
+<the object and field from validate_fix>
 
 ## Rollback
 Revert this PR; ArgoCD re-syncs the previous value.
