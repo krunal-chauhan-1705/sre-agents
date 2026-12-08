@@ -119,7 +119,9 @@ def snapshot(box, repo: str | None = None) -> dict:
     r = box.execute(f"test -d {q}/.git")
     if r.exit_code != 0:
         raise ValueError(f"no git checkout at {repo}: clone the repo there first")
-    _run(box, f"git -C {q} add -A")
+    # test runs leave caches behind; they are never part of a fix
+    _run(box, f"grep -qx '__pycache__/' {q}/.git/info/exclude 2>/dev/null || "
+              f"printf '__pycache__/\\n*.pyc\\n.pytest_cache/\\n' >> {q}/.git/info/exclude; git -C {q} add -A")
     names = _run(box, f"git -C {q} diff --cached --name-status --no-renames")
     files = [tuple(line.split("\t", 1)) for line in names.splitlines() if "\t" in line]
     return {

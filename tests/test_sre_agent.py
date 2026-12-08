@@ -644,6 +644,10 @@ def test_snapshot_sees_the_change_and_its_id_follows_the_content(workcopy):
     assert rm.snapshot(box)["files"] == []
     (workcopy / "src/voyager/app.py").write_text("def journey(r):\n    return r.get('pulse_rate')\n")
     (workcopy / "src/voyager/test_app.py").write_text("def test_x():\n    pass\n")
+    (workcopy / "src/voyager/__pycache__").mkdir()                       # left behind by a test run
+    (workcopy / "src/voyager/__pycache__/app.cpython-312.pyc").write_bytes(b"\x00\x01")
+    (workcopy / "src/voyager/.pytest_cache").mkdir()
+    (workcopy / "src/voyager/.pytest_cache/README.md").write_text("cache")
     snap = rm.snapshot(box)
     assert snap["files"] == [("M", "src/voyager/app.py"), ("A", "src/voyager/test_app.py")]
     assert "+    return r.get('pulse_rate')" in snap["patch"] and len(snap["change_id"]) == 12
