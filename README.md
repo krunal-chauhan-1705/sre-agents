@@ -3,8 +3,9 @@
 A reusable SRE agent harness on a self-hosted LangGraph Agent Server (split API/queue). An alert
 starts a run; the main agent diagnoses it and hands a fix to a fix agent; a human approves (HITL)
 and merges the PR. **Core** = what every SRE agent needs. **Plugins** = optional features a
-project switches on. **Project** = everything about one cluster/team, in its own directory, so a
-new project's agent is a new project dir, not a code change.
+project switches on. **Project** = everything about one cluster/team: a few files that live with
+that team's deployment (the agent's Helm chart), not in this repo or its image. One image serves
+every project.
 
 ```
 src/sre_agent/                 THE HARNESS (shared by every project)
@@ -15,7 +16,7 @@ src/sre_agent/                 THE HARNESS (shared by every project)
   helm_repair.py               helm-repair-agent: one values change -> validate -> PR (extensible)
   notify.py                    where updates go (the notifier plugins), /progress from the worker
   webhook.py                   the API server's routes: /alertmanager, /agent-events, /progress (+ plugins')
-  project.py                   loads the project (SRE_PROJECT=<name> or SRE_PROJECT_DIR=<dir>)
+  project.py                   loads the project from SRE_PROJECT_DIR (the chart mounts it at /project)
   helm.py github.py            shared helpers (offline helm render/diff, GitHub API)
   context/                     AGENTS.md + memory/*.md (core memory), skills/, *-skills/ (subagents)
   plugins/                     OPTIONAL features
@@ -23,26 +24,26 @@ src/sre_agent/                 THE HARNESS (shared by every project)
     slack/                     notifier: incident threads, approval cards, progress (else: Chat UI)
     vcluster_test/             extends helm-repair-agent: install the change in a throwaway vcluster first
     remediation/               remediation-agent: code / templates / several files, in an agent-sandbox pod
-projects/sre-demo/             ONE PROJECT
-  project.yaml                 gitops repo, fixable charts (+ source dirs), core settings, plugins + settings
-  context/PROJECT.md           the project's memory section (cluster, own runtime, quirks)
-  context/apps.md              the apps catalog data (apps, source, chart, who calls whom); how to use it:
-                               the harness skill apps-catalog. Any context file with the same path as a
-                               harness one overrides it
-tests/                         no network, fake model
+tests/                         no network, fake model; tests/project/ = a project fixture (sre-demo)
 deploy/chat-ui/Dockerfile      Agent Chat UI for assistant sre_agent
 ```
 
-## A new project
+## A project (lives with its deployment, not here)
 
-1. `cp -r projects/sre-demo projects/<name>` and edit `project.yaml`: `gitops_repo`, `charts`
-   (only these can be fixed; never list the agent's own runtime), the core blocks (`alerts`,
-   `observability`, `helm_repair`, `limits`), and `plugins` (delete a block to switch it off).
-2. Rewrite `context/PROJECT.md` (the cluster, the agent's own runtime, quirks) and
-   `context/apps.md` (apps, source dirs, charts, who calls whom).
-3. Deploy the same image with `SRE_PROJECT=<name>`, or mount the project dir anywhere and set
-   `SRE_PROJECT_DIR`. Secrets and endpoints stay in env (`MODEL`, `GITHUB_PAT`,
-   `GRAFANA_MCP_URL`, `SLACK_*`, `AGENT_EVENTS_URL`, optional `AGENT_API_URL`).
+The agent's Helm chart has a `project/` folder; the chart turns it into a ConfigMap mounted at
+`/project` in both pods (`SRE_PROJECT_DIR=/project`). For sre-demo:
+`sre-gitops/charts/infra/sre-agent/project/`.
+
+```
+project/
+  project.yaml          gitops repo, fixable charts (+ source dirs), core settings (alerts,
+                        observability, helm_repair, limits), plugins: each `enabled` + settings,
+                        pointing at the chart's values.yaml (rendered with Helm `tpl`)
+  context/PROJECT.md    the project's memory section: the cluster, the agent's own runtime, quirks
+  context/apps.md       the apps catalog data: apps, source dirs, charts, who calls whom
+```
+A new project = the same chart and image, another release with its own `values.yaml` and
+`project/`. Change a project = a commit there; ArgoCD syncs; pods restart (`projectRevision`).
 
 ## A new plugin
 

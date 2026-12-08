@@ -3,7 +3,7 @@ throwaway vcluster test or a code sandbox; those live here. What every SRE agent
 intake, observability, GitOps, the helm-repair-agent fix path, the main agent) is the core harness.
 
 A plugin is a module with `plugin(project, settings) -> Plugin`. project.yaml's `plugins:` block
-says which ones run and gives each its settings; remove a block to switch it off. Names are
+lists them, each with `enabled: true|false` and its settings. Names are
 modules in this package (`slack` -> sre_agent.plugins.slack) or full module paths for plugins that
 live elsewhere (`mycompany.sre.jira`).
 
@@ -59,10 +59,11 @@ class Plugin:
 
 
 def load(project) -> list[Plugin]:
+    """The plugins switched on in project.yaml (`enabled: true`), in the order listed."""
     plugins = []
-    for name, settings in project.plugins.items():
+    for name, settings in project.enabled_plugins.items():
         module = importlib.import_module(name if "." in name else f"{__name__}.{name}")
-        plugins.append(module.plugin(project, settings or {}))
+        plugins.append(module.plugin(project, settings))
     return plugins
 
 

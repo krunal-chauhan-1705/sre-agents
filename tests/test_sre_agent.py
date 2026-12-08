@@ -553,16 +553,22 @@ def test_plugins_switch_optional_features_on_and_off():
 
 
 
-def test_project_loads_from_any_directory(tmp_path):
+def test_project_loads_from_a_mounted_configmap(tmp_path):
+    """The chart mounts project/ as a ConfigMap: flat keys (context__apps.md) plus ..data internals."""
+    from sre_agent import plugins
     from sre_agent.project import load
-    (tmp_path / "context").mkdir()
-    (tmp_path / "context/PROJECT.md").write_text("## p\n")
+    (tmp_path / "..2026_12_08").mkdir()                       # kubelet's atomic-update dirs: ignored
+    (tmp_path / "..2026_12_08/context__PROJECT.md").write_text("stale copy")
+    (tmp_path / "context__PROJECT.md").write_text("## other\n")
+    (tmp_path / "context__apps.md").write_text("| api | services/api |\n")
     (tmp_path / "project.yaml").write_text(
         "name: other\ngitops_repo: acme/gitops\ncharts:\n  api: {dir: deploy/api, namespace: prod, source: services/api}\n"
-        "plugins:\n  gitops: {}\n")
+        "plugins:\n  slack: {enabled: false}\n  vcluster_test: {enabled: true, namespace: test}\n")
     p = load(tmp_path)
-    assert p.charts["api"].source == "services/api" and list(p.plugins) == ["gitops"]
-
+    assert p.charts["api"].source == "services/api"
+    assert p.context_files() == {"/PROJECT.md": "## other\n", "/apps.md": "| api | services/api |\n"}
+    assert p.enabled_plugins == {"vcluster_test": {"namespace": "test"}}       # off = not loaded
+    assert [x.name for x in plugins.load(p)] == ["vcluster_test"]
 
 def test_vcluster_fixtures_only_for_names_that_exist():
     from sre_agent.plugins import vcluster_test as vt

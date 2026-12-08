@@ -150,11 +150,9 @@ class AnnounceDiagnosis(AgentMiddleware):
 
 def context_files() -> dict[str, str]:
     """Store key -> content (keys relative to /agent/): the harness context dir, then the
-    project's context dir on top (a project file with the same path wins)."""
-    out = {}
-    for root in (CONTEXT_DIR, PROJECT.context_dir):
-        out |= {"/" + f.relative_to(root).as_posix(): f.read_text() for f in sorted(root.rglob("*.md"))}
-    return out
+    project's context on top (a project file with the same path wins)."""
+    harness = {"/" + f.relative_to(CONTEXT_DIR).as_posix(): f.read_text() for f in sorted(CONTEXT_DIR.rglob("*.md"))}
+    return harness | PROJECT.context_files()
 
 
 CORE_MEMORY = ["/agent/AGENTS.md", "/agent/memory/observability.md", "/agent/memory/gitops.md"]

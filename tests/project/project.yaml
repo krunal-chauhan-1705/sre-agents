@@ -1,6 +1,5 @@
-# The sre-demo project: a minikube cluster managed by ArgoCD from sre-gitops.
-# Everything project-specific lives here and in context/; the harness (src/sre_agent) is shared.
-# Select a project with SRE_PROJECT=<dir name under projects/> or SRE_PROJECT_DIR=<any dir>.
+# Test fixture: the sre-demo project as the tests see it. The real one lives with its deployment
+# (sre-gitops charts/infra/sre-agent/project/), mounted into the pods via SRE_PROJECT_DIR.
 name: sre-demo
 gitops_repo: krunal-chauhan-1705/sre-gitops    # GitHub owner/repo the fix PRs go to (env GITOPS_REPO overrides)
 
@@ -21,16 +20,13 @@ observability:                     # Grafana MCP (URL via env GRAFANA_MCP_URL)
   drop_tools: [query_loki_patterns, query_loki_stats, analyze_loki_labels]
 helm_repair: {calls: 15}           # helm-repair-agent: one values change -> PR
 
-# --- optional plugins (remove a block to switch the feature off) ---
+# --- optional plugins: on/off + settings (in a cluster: pointers into the chart's values.yaml) ---
 plugins:
-  slack: {}                        # incident threads, approval cards, progress (tokens via env SLACK_*);
-                                   # without it, approvals happen in Agent Chat UI
-  vcluster_test:                   # helm-repair-agent installs the change in a throwaway vcluster first
+  slack: {enabled: true}
+  vcluster_test:
+    enabled: true
     namespace: sbx
     kubeconfig_secret: vc-sbx
     image: alpine/k8s:1.30.14
     prometheus_url: http://prometheus-server.o11y.svc.cluster.local
-  remediation:                     # remediation-agent: code / templates / several files, in a sandbox
-    calls: 35
-    namespace: agent-sandboxes
-    warmpool: sre-code
+  remediation: {enabled: true, calls: 35, namespace: agent-sandboxes, warmpool: sre-code}
