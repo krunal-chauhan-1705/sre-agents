@@ -184,7 +184,7 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = ()):
         model=model,
         tools=[*tools, recent_changes, chart_values],
         system_prompt=SYSTEM_PROMPT,
-        memory=["/agent/AGENTS.md", "/agent/apps-catalog.md"],
+        memory=["/agent/AGENTS.md"],
         skills=["/agent/skills/"],
         # Raw schema: langchain picks per call, native for Claude (profile above), tool-call for
         # models without native support (the OpenRouter fallback).

@@ -517,7 +517,7 @@ def test_chart_values_reads_upstream_and_nested_defaults(tmp_path):
 def test_context_has_no_hardcoded_workloads_or_values():
     """Skills guide the flow; workloads, datasource UIDs and values are looked up live."""
     import re
-    text = "\n".join(v for k, v in context_files().items() if k != "/apps-catalog.md")  # the one place apps are named
+    text = "\n".join(v for k, v in context_files().items() if k != "/skills/apps-catalog/SKILL.md")  # the one place apps are named
     for word in ("pulsar", "voyager", "loadgen", "aftds3eabe7eoa", "afsy81ikodqm8d", "5001", "5050"):
         assert word not in text, word
     assert not re.search(r"\b\d+(Mi|Gi)\b", text), re.search(r"\b\d+(Mi|Gi)\b", text)

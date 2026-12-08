@@ -10,7 +10,7 @@ is a guess. Every answer comes from the repo, git history or the chart itself.
 
 ## 1. Workload -> ArgoCD app -> chart
 
-- Apps in the apps catalog (`/agent/apps-catalog.md`) name their chart and source directly:
+- Apps in `apps-catalog` have their chart and source listed:
   start there.
 - `ls /gitops/apps/`: one ArgoCD Application per chart. Read the one for your workload:
   `spec.source.path` is the chart directory, `spec.destination.namespace` the namespace,
