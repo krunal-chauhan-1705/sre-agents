@@ -48,8 +48,9 @@ class ThreadSandbox(BaseSandbox):
 
     def _client(self):
         from k8s_agent_sandbox import SandboxClient  # noqa: PLC0415 (loads kube config: not at import)
-        from k8s_agent_sandbox.models import SandboxdInClusterConnectionConfig  # noqa: PLC0415
-        return SandboxClient(connection_config=SandboxdInClusterConnectionConfig(mode="in-cluster-pod-ip"))
+        from k8s_agent_sandbox.models import SandboxInClusterConnectionConfig  # noqa: PLC0415
+        # straight to the pod's HTTP runtime (:8888, pod IP from the Sandbox status): no router
+        return SandboxClient(connection_config=SandboxInClusterConnectionConfig())
 
     def box(self, tid: str | None = None):
         tid = tid or thread_id()
