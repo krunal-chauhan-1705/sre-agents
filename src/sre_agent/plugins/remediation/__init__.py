@@ -28,7 +28,7 @@ from langgraph_sdk import get_client
 from sre_agent.github import GITHUB_API, add_reviewers, github_headers
 from sre_agent.helm import rendered_changes
 from sre_agent.plugins import HideTools, Kit, Plugin
-from sre_agent.notify import api_url
+from sre_agent.notify import api_url, post_progress
 from sre_agent.project import CHARTS, PROJECT, App
 
 log = logging.getLogger(__name__)
@@ -105,6 +105,57 @@ class ReleaseSandbox(AgentMiddleware):
             await asyncio.to_thread(SANDBOX.release, tid)
         except Exception:  # noqa: BLE001 (TTL deletes it anyway)
             log.warning("could not release the sandbox of thread %s", tid, exc_info=True)
+
+
+# --- progress lines in the incident's thread (Slack, if that plugin is on) ---
+
+CHECK_ICONS = {"READY": ":white_check_mark:", "FAILED": ":x:", "INVALID": ":warning:", "DUPLICATE": ":repeat:"}
+HELM_INSTALL = re.compile(r"\bhelm\s+(upgrade\s+--install|install)\b")
+
+
+def check_summary(text: str) -> str | None:
+    """check_change's answer as one short progress message: verdict, files and checks, no diff."""
+    head, _, rest = (text or "").partition("\n")
+    verdict = head.split(" ", 1)[0].rstrip(":")
+    if verdict not in CHECK_ICONS:
+        return None
+    body = rest.split("\nDiff:", 1)[0].strip()
+    return f"{CHECK_ICONS[verdict]} *Sandbox check:* {head}" + (f"\n```\n{body[:1500]}\n```" if body else "")
+
+
+def install_summary(command: str, output: str) -> str | None:
+    """A `helm install` into the vcluster from the sandbox (chart changes): its result, short."""
+    if not HELM_INSTALL.search(command or ""):
+        return None
+    m = re.search(r"\[Command (succeeded|failed) with exit code (\d+)\]", output or "")
+    ok = m is not None and m.group(1) == "succeeded"
+    tail = "\n".join((output or "").strip().splitlines()[-8:])[:1200]
+    return (f"{':white_check_mark:' if ok else ':x:'} *vcluster install from the sandbox:* "
+            f"{'PASSED' if ok else 'FAILED'}\n```\n{tail}\n```")
+
+
+class Progress(AgentMiddleware):
+    """What the remediation-agent is doing, in the incident's thread: it started in a sandbox, each
+    check_change verdict (files, tests, schema), each vcluster install. The approval card follows."""
+
+    async def abefore_agent(self, state, runtime):
+        await post_progress(thread_id(), ":hammer_and_wrench: *remediation-agent* is working in a sandbox: "
+                                         "clone the repo, reproduce the failure with a test, fix it, check it.")
+
+    async def awrap_tool_call(self, request, handler):
+        msg = await handler(request)
+        tc = request.tool_call
+        content = getattr(msg, "content", "")
+        content = content if isinstance(content, str) else str(content)
+        if tc.get("name") == "check_change":
+            text = check_summary(content)
+        elif tc.get("name") == "execute":
+            text = install_summary((tc.get("args") or {}).get("command", ""), content)
+        else:
+            text = None
+        if text:
+            await post_progress(thread_id(), text)
+        return msg
 
 
 # --- reading and checking the change (pure helpers take the box, so tests use a local shell) ---
@@ -376,7 +427,7 @@ def build_agent(kit: Kit, calls: int, sandbox=None):
         tools=[check_change, propose_change_pr],
         system_prompt=PROMPT.format(repo=PROJECT.gitops_repo),
         skills=["/agent/remediation-skills/"],
-        middleware=[*kit.middleware(calls), HideTools({"task"}), ReleaseSandbox()],
+        middleware=[*kit.middleware(calls), HideTools({"task"}), Progress(), ReleaseSandbox()],
         backend=CompositeBackend(default=sandbox or SANDBOX,
                                  routes={"/agent/": StoreBackend(namespace=lambda _rt: kit.context_ns)}),
         permissions=[FilesystemPermission(operations=["write"], paths=["/agent/**"], mode="deny")],

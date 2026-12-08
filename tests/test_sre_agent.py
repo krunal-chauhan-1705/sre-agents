@@ -811,3 +811,19 @@ def test_hide_tools_keeps_task_from_the_remediation_model():
     call = SimpleNamespace(tool_call={"name": "task", "id": "1", "args": {}})
     out = asyncio.run(hide.awrap_tool_call(call, None))
     assert "not available" in out.content
+
+
+def test_remediation_progress_lines_are_short_and_skip_the_diff():
+    from sre_agent.plugins.remediation import check_summary, install_summary
+    ready = "READY (change 0123456789ab)\nFiles: M src/voyager/app.py\nChecks:\nPASS tests src/voyager: 3 passed\nDiff:\n```diff\n+x\n```"
+    line = check_summary(ready)
+    assert line.startswith(":white_check_mark: *Sandbox check:* READY (change 0123456789ab)")
+    assert "PASS tests" in line and "+x" not in line                      # the diff stays on the card
+    assert check_summary("FAILED (change 0123456789ab): fix it\nChecks:\nFAIL tests").startswith(":x:")
+    assert check_summary("DUPLICATE: PR #3 already open").startswith(":repeat:")
+    assert check_summary("some other text") is None
+    out = "Release \"pulsar\" has been upgraded.\n[Command succeeded with exit code 0]"
+    assert install_summary("helm upgrade --install pulsar repo/charts/apps/pulsar -n default --wait", out).startswith(
+        ":white_check_mark: *vcluster install from the sandbox:* PASSED")
+    assert "FAILED" in install_summary("cd repo && helm install x y", "Error: timed out\n[Command failed with exit code 1]")
+    assert install_summary("helm template pulsar repo/charts/apps/pulsar", out) is None   # not an install
