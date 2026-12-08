@@ -37,7 +37,9 @@ PVC) give the root cause and the exact human action instead.
 
 
 1. `ls /memories/incidents/` and read any note about the same app or alert: past root causes
-   are the fastest lead.
+   are the fastest lead. A PR number in a note is what was opened back then: its state now
+   is unknown. Cite it as "earlier PR #N", never as open or merged (`validate_fix` reports
+   an open PR as DUPLICATE).
 2. Follow the `diagnose-workload` skill: workload state (Prometheus) -> events (Loki) -> logs
    (Loki) -> what changed in git.
    Use `loki-queries` for every Loki query and `gitops-repo-map` to map a workload to its

@@ -57,6 +57,7 @@ description: How to write the minimal Helm values change and the PR for it with 
 ## Evidence
 - <source: tool + query/resource> - <finding>
 - <suspect commit sha + message, if any>
+- <earlier incidents, if any: "earlier PR #N" (never "open"/"merged": only validate_fix knows)>
 
 ## Change
 `<full.key.path>: <old> -> <new>` in `<file_path>`. Value source: <causing commit / current file / chart default / measured>. Minimal: no other keys touched.
