@@ -17,12 +17,14 @@ import logging
 from langchain.agents.middleware import AgentMiddleware, ModelCallLimitMiddleware
 from langchain_anthropic import ChatAnthropic
 from langchain_core.runnables import RunnableConfig
+from langgraph.config import get_config
 from langchain_openai import ChatOpenAI
 from langgraph_sdk.runtime import ServerRuntime
 from pydantic import BaseModel, Field
 
 from sre_agent.mcp import load_tools
 from sre_agent.tools import GITOPS_DIR, chart_values, describe_fix, propose_fix_pr, recent_changes, validate_fix_tool
+from sre_agent.vcluster_test import post_progress, test_in_vcluster
 
 log = logging.getLogger(__name__)
 CONTEXT_NS = ("sre_agent", "context")
@@ -116,6 +118,20 @@ class Fallback(AgentMiddleware):
             return await handler(request.override(model=self.model))
 
 
+class AnnounceDiagnosis(AgentMiddleware):
+    """When the main agent hands a fix to fix-agent, post its diagnosis (root cause, evidence,
+    change) to the incident's Slack thread first, so the SRE team reads it before the vcluster
+    test and the approval card."""
+
+    async def awrap_tool_call(self, request, handler):
+        tc = request.tool_call
+        if tc.get("name") == "task" and (tc.get("args") or {}).get("subagent_type") == "fix-agent":
+            thread_id = str(get_config()["configurable"]["thread_id"])
+            text = (tc["args"].get("description") or "")[:2800]
+            await post_progress(thread_id, f":mag: *Diagnosis* (handing the fix to fix-agent)\n{text}", mark="diag_posted")
+        return await handler(request)
+
+
 class PlainToolText(AgentMiddleware):
     """MCP tools return content blocks ([{"type": "text", "text": ...}]); Agent Chat UI renders
     those as "[object Object]". Store text-only results as one plain string instead."""
@@ -130,7 +146,10 @@ class PlainToolText(AgentMiddleware):
 FIX_AGENT_PROMPT = (
     "You turn a finished diagnosis into ONE minimal Helm values change. Follow your helm-fix-pr "
     "skill: read the current file under /gitops/, draft the change in /drafts/, check it with "
-    "validate_fix until it is VALID, then propose it with propose_fix_pr. If validate_fix returns "
+    "validate_fix until it is VALID, then install it in the throwaway vcluster with test_in_vcluster "
+    "(same arguments), and only then propose it with propose_fix_pr. If the test FAILED, fix the "
+    "draft and validate + test again (at most 2 more times), or report that no working fix was "
+    "found. If validate_fix returns "
     "DUPLICATE, another incident already fixed or is fixing this file: do not propose; return the "
     "existing fix (PR link or incident) as your result. Change only the keys "
     "the fix needs. Return the PR URL, or the reason no PR was opened."
@@ -171,7 +190,7 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = ()):
         # models without native support (the OpenRouter fallback).
         response_format=DiagnosisResult,
         # Outermost first: the call cap, then fallback (each model gets its own deadline).
-        middleware=[ModelCallLimitMiddleware(run_limit=MAIN_CALL_LIMIT), *fallback, ModelDeadline(), PlainToolText()],
+        middleware=[ModelCallLimitMiddleware(run_limit=MAIN_CALL_LIMIT), *fallback, ModelDeadline(), AnnounceDiagnosis(), PlainToolText()],
         backend=CompositeBackend(
             default=StateBackend(),
             routes={
@@ -192,7 +211,7 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = ()):
             "system_prompt": FIX_AGENT_PROMPT,
             "model": fix_model,
             "middleware": [ModelCallLimitMiddleware(run_limit=FIX_CALL_LIMIT), *fallback, ModelDeadline()],
-            "tools": [chart_values, validate_fix_tool, propose_fix_pr],
+            "tools": [chart_values, validate_fix_tool, test_in_vcluster, propose_fix_pr],
             "skills": ["/agent/fix-skills/"],
             # A subagent's permissions REPLACE the parent's (docs): read-only except its
             # scratch drafts (thread state). First matching rule wins.

@@ -521,3 +521,78 @@ def test_context_has_no_hardcoded_workloads_or_values():
     for word in ("pulsar", "voyager", "loadgen", "aftds3eabe7eoa", "afsy81ikodqm8d", "5001", "5050"):
         assert word not in text, word
     assert not re.search(r"\b\d+(Mi|Gi)\b", text), re.search(r"\b\d+(Mi|Gi)\b", text)
+
+
+def test_vcluster_fixtures_only_for_names_that_exist():
+    from sre_agent import vcluster_test as vt
+    deploy = {"kind": "Deployment", "metadata": {"name": "grafana"}, "spec": {"template": {"spec": {
+        "containers": [{"env": [{"valueFrom": {"secretKeyRef": {"name": "grafana-admin", "key": "admin-user"}}},
+                                {"valueFrom": {"secretKeyRef": {"name": "grafana-admin", "key": "admin-password"}}}],
+                        "envFrom": [{"configMapRef": {"name": "external-cm"}}]}],
+        "volumes": [{"secret": {"secretName": "chart-made"}}]}}}}
+    made = {"kind": "Secret", "metadata": {"name": "chart-made"}}
+    secrets, cms = vt.referenced([deploy, made])
+    assert secrets == {"grafana-admin": {"admin-user", "admin-password"}} and cms == {"external-cm": set()}
+    out = vt.fixtures_yaml("o11y", secrets, cms, existing={("Secret", "grafana-admin")})
+    docs = list(yaml.safe_load_all(out))
+    assert [d["metadata"]["name"] for d in docs] == ["grafana-admin"]                 # external-cm does not exist
+    assert set(docs[0]["stringData"]) == {"admin-user", "admin-password"}
+    assert "sre-agent-test-fixture" in out
+    # a typo'd name gets no fixture, so the install fails like production would
+    assert vt.fixtures_yaml("o11y", {"grafana-admin-creds": {"admin-user"}}, {}, existing={("Secret", "grafana-admin")}) == ""
+
+
+def test_vcluster_job_is_fixed_and_credential_free():
+    from sre_agent import vcluster_test as vt
+    cm, job = vt.job_manifests("test-pulsar-1", "pulsar", "charts/apps/pulsar", "default", b"tgz", "")
+    pod = job["spec"]["template"]["spec"]
+    assert job["metadata"]["namespace"] == cm["metadata"]["namespace"] == "sbx"
+    assert pod["automountServiceAccountToken"] is False
+    assert pod["containers"][0]["image"] == vt.IMAGE
+    assert pod["containers"][0]["command"][:2] == ["sh", "/input/test.sh"]
+    assert {"name": "vc", "secret": {"secretName": "vc-sbx", "items": [{"key": "config", "path": "config"}]}} in pod["volumes"]
+    assert cm["data"]["test.sh"] == vt.SCRIPT and "helm upgrade --install" in vt.SCRIPT and "--wait" in vt.SCRIPT
+    assert job["spec"]["activeDeadlineSeconds"] == vt.JOB_DEADLINE and job["spec"]["backoffLimit"] == 0
+
+
+def test_vcluster_result_parsing_and_messages():
+    from sre_agent import vcluster_test as vt
+    logs = "=== HELM\nRelease \"pulsar\" installed\n=== WORKLOADS\npulsar 1/1\nSRE_TEST_RESULT status=PASSED seconds=34"
+    assert vt.parse_result(logs) == ("PASSED", 34)
+    assert vt.parse_result("garbage") == ("UNAVAILABLE", None)
+    assert "SRE_TEST_RESULT" not in vt.excerpt(logs)
+    assert "PASSED" in vt.slack_text("result", "pulsar", "f", "PASSED", 34, "ok")
+    assert "FAILED" in vt.slack_text("result", "pulsar", "f", "FAILED", 9, "ImagePullBackOff") and "ImagePullBackOff" in vt.slack_text("result", "pulsar", "f", "FAILED", 9, "ImagePullBackOff")
+    assert "Testing the fix in vcluster" in vt.slack_text("start", "pulsar", "charts/apps/pulsar/values.yaml")
+
+
+def test_chart_tarball_swaps_in_the_proposal(repo):
+    import io
+    import tarfile as tf
+    from sre_agent import vcluster_test as vt
+    new = VALUES.replace("failEvery: 3", "failEvery: 0")
+    data = vt.chart_tarball("pulsar", "charts/apps/pulsar/values.yaml", new, root=repo)
+    with tf.open(fileobj=io.BytesIO(data)) as t:
+        assert t.extractfile("charts/apps/pulsar/values.yaml").read().decode() == new
+        assert "charts/apps/pulsar/templates/deployment.yaml" in t.getnames()
+
+
+def test_verdict_from_history_gates_and_labels_the_card(monkeypatch, repo):
+    from langchain_core.messages import AIMessage, ToolMessage
+    from sre_agent import vcluster_test as vt
+    monkeypatch.setattr(tools, "GITOPS_DIR", repo)
+    f, new = "charts/apps/pulsar/values.yaml", VALUES.replace("failEvery: 3", "failEvery: 0")
+    args = {"app": "pulsar", "file_path": f, "new_content": new}
+    def history(verdict):
+        return [AIMessage(content="", tool_calls=[{"name": "test_in_vcluster", "args": args, "id": "t1"}]),
+                ToolMessage(content=verdict, tool_call_id="t1")]
+    assert vt.tested(history("PASSED in 34s\n..."), f, new) == ("PASSED", 34)
+    assert vt.tested(history("PASSED in 34s"), f, new + "\n# other") is None          # a different change is untested
+    assert "PASSED in 34s" in vt.card_line(("PASSED", 34)) and "NOT TESTED" in vt.card_line(None)
+    card = tools.describe_fix({"args": {**args, "title": "t"}}, {"messages": history("FAILED in 9s\nboom")}, None)
+    assert card.startswith(":x: Tested in vcluster sbx: FAILED")
+
+    class RT:
+        state = {"messages": history("FAILED in 9s\nboom")}
+    out = asyncio.run(tools.propose_fix_pr.coroutine(app="pulsar", file_path=f, new_content=new, title="t", body="b", runtime=RT()))
+    assert out.startswith("No PR opened: this exact change FAILED its vcluster test")

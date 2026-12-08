@@ -120,6 +120,14 @@ async def agent_events(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+async def progress(request: Request) -> JSONResponse:
+    """In-cluster only: the worker's progress messages for an incident's Slack thread (only this
+    pod holds the Slack connection)."""
+    body = await request.json()
+    posted = await slack.post_progress(str(body.get("thread_id", "")), str(body.get("text", "")), body.get("mark"))
+    return JSONResponse({"posted": posted})
+
+
 @contextlib.asynccontextmanager
 async def lifespan(_app):
     handler = await slack.start()  # SL-01: no-op unless SLACK_SOCKET_MODE=true (API pod only, AS-05)
@@ -133,4 +141,5 @@ async def lifespan(_app):
 app = Starlette(routes=[
     Route("/alertmanager", alertmanager, methods=["POST"]),
     Route("/agent-events", agent_events, methods=["POST"]),
+    Route("/progress", progress, methods=["POST"]),
 ], lifespan=lifespan)

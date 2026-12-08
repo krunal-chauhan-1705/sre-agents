@@ -136,8 +136,8 @@ async def notify_run(thread_id: str, run_status: str | None) -> None:
             return
         channel, meta = os.environ["SLACK_CHANNEL_ID"], thread.get("metadata") or {}
         it = pending_interrupt(thread)
-        if it:  # diagnosis first, so the approver can judge the card that follows
-            if diag := diagnosis_text(it):
+        if it:  # diagnosis first (unless fix delegation already posted it), then the card
+            if not meta.get("diag_posted") and (diag := diagnosis_text(it)):
                 await _app.client.chat_postMessage(channel=channel, thread_ts=ts, text=diag)
             card = await _app.client.chat_postMessage(channel=channel, thread_ts=ts, text="Approval needed",
                                                       blocks=approval_blocks(thread_id, it))
@@ -149,6 +149,25 @@ async def notify_run(thread_id: str, run_status: str | None) -> None:
             await _app.client.chat_postMessage(channel=channel, thread_ts=ts, text=text)
     except Exception:  # noqa: BLE001
         log.exception("Slack: could not report run on thread %s", thread_id)
+
+
+async def post_progress(thread_id: str, text: str, mark: str | None = None) -> bool:
+    """A progress message from the worker (diagnosis, vcluster test started/result) as a reply in
+    the incident's Slack thread. `mark` sets a thread metadata flag (e.g. diag_posted)."""
+    if _app is None:
+        return False
+    try:
+        thread = await get_client().threads.get(thread_id)
+        ts = (thread.get("metadata") or {}).get("slack_ts")
+        if not ts:  # Chat UI threads have no Slack thread
+            return False
+        await _app.client.chat_postMessage(channel=os.environ["SLACK_CHANNEL_ID"], thread_ts=ts, text=text[:3900])
+        if mark:
+            await get_client().threads.update(thread_id, metadata={mark: True})
+        return True
+    except Exception:  # noqa: BLE001
+        log.exception("Slack: could not post progress on thread %s", thread_id)
+        return False
 
 
 async def decide(thread_id: str, interrupt_id: str, decision: dict) -> tuple[str | None, dict | None]:
