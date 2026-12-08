@@ -1,11 +1,15 @@
-"""remediation-agent: fixes that need more than one Helm values change (app code under src/<app>/,
-chart templates, several chart files), made and proven inside an agent-sandbox pod.
+"""remediation: `remediation-agent`, for fixes one values change cannot make (an app's code, chart
+templates, several chart files), made and proven inside an agent-sandbox pod.
 
 The sandbox is only a workshop: one pod per incident thread (claimed from the warm pool, labelled
 with the thread id), no GitHub token, no real-cluster credentials (only the throwaway vcluster's).
 This module runs in the agent's worker: it reads the change out of the sandbox, checks it, and
 opens the PR behind human approval. Like propose_fix_pr, the model chooses the content and this
 code chooses where it may go (allow-listed directories of one app).
+
+Settings: calls (model-call cap, default 35), namespace + warmpool (the SandboxWarmPool to claim
+from). Needs: agent-sandbox installed, a SandboxTemplate running agent-sandbox's HTTP runtime, a
+Role letting the worker's ServiceAccount manage SandboxClaims in `namespace`.
 """
 import asyncio
 import base64
@@ -21,15 +25,20 @@ from langchain.tools import ToolRuntime, tool
 from langgraph.config import get_config
 from langgraph_sdk import get_client
 
-from sre_agent.tools import CHARTS, GITHUB_API, App, add_reviewers, api_url, github_headers, rendered_changes
+from sre_agent.github import GITHUB_API, add_reviewers, github_headers
+from sre_agent.helm import rendered_changes
+from sre_agent.plugins import HideTools, Kit, Plugin
+from sre_agent.progress import api_url
+from sre_agent.project import CHARTS, PROJECT, App
 
 log = logging.getLogger(__name__)
 
-NAMESPACE = os.environ.get("SANDBOX_NAMESPACE", "agent-sandboxes")
-WARMPOOL = os.environ.get("SANDBOX_WARMPOOL", "sre-code")
+SETTINGS = PROJECT.plugins.get("remediation") or {}   # project.yaml: plugins.remediation
+NAMESPACE = SETTINGS.get("namespace", "agent-sandboxes")
+WARMPOOL = SETTINGS.get("warmpool", "sre-code")
 TTL = 2 * 3600                 # a claim left behind (run abandoned at the approval card) is deleted after this
 EXEC_TIMEOUT = 300             # seconds per command unless the agent asks for more (sandboxd caps it)
-REPO = "/app/work/repo"        # where the skills tell the agent to clone sre-gitops
+REPO = "/app/work/repo"        # where the prompt tells the agent to clone the GitOps repo
 MAX_FILES, MAX_DIFF_LINES = 10, 400
 SCOPE_LABEL = "deepagents.agents.x-k8s.io/thread"   # K8sAgentSandbox.from_labels_scope's label
 
@@ -101,8 +110,9 @@ class ReleaseSandbox(AgentMiddleware):
 # --- reading and checking the change (pure helpers take the box, so tests use a local shell) ---
 
 def allowed_dirs(app: str) -> list[str]:
-    chart_dir = CHARTS[app][0]
-    return [f"{chart_dir}/"] + ([f"src/{app}/"] if chart_dir.startswith("charts/apps/") else [])
+    """The app's chart, and its source code if the GitOps repo has it (project.yaml `source`)."""
+    c = CHARTS[app]
+    return [f"{c.dir}/"] + ([f"{c.source}/"] if c.source else [])
 
 
 def _run(box, command: str) -> str:
@@ -148,16 +158,17 @@ def run_checks(box, app: str, paths: list[str], repo: str | None = None) -> tupl
     """Deterministic gates, run in the sandbox: the app's tests if its code changed, the rendered
     chart against the Kubernetes schemas if the chart changed."""
     repo, lines, ok = repo or REPO, [], True
-    if any(p.startswith(f"src/{app}/") for p in paths):
-        d = shlex.quote(f"{repo}/src/{app}")
+    source = CHARTS[app].source
+    if source and any(p.startswith(f"{source}/") for p in paths):
+        d = shlex.quote(f"{repo}/{source}")
         r = box.execute(f"cd {d} && pip install -q -r requirements.txt >/dev/null 2>&1; "
                         f"python -m pytest -q >/tmp/pytest.log 2>&1; rc=$?; tail -15 /tmp/pytest.log; exit $rc")
         ok &= r.exit_code == 0
         last = r.output.strip().splitlines()[-1] if r.output.strip() else "no output"
-        lines.append(f"{'PASS' if r.exit_code == 0 else 'FAIL'} tests src/{app}: {last}")
+        lines.append(f"{'PASS' if r.exit_code == 0 else 'FAIL'} tests {source}: {last}")
         if r.exit_code:
             lines.append(r.output.strip()[-1500:])
-    chart_dir, ns = CHARTS[app]
+    chart_dir, ns = CHARTS[app].dir, CHARTS[app].namespace
     if any(p.startswith(f"{chart_dir}/") for p in paths):
         c = shlex.quote(f"{repo}/{chart_dir}")
         r = box.execute(f"helm template {app} {c} -n {ns} >/tmp/rendered.yaml 2>/tmp/helm.log || "
@@ -194,8 +205,8 @@ def check_text(box, app: str) -> tuple[str, dict]:
     paths = [p for _s, p in snap["files"]]
     ok, checks = run_checks(box, app, paths)
     rendered = ""
-    if any(p.startswith(CHARTS[app][0] + "/") for p in paths):
-        charts = {p: c for p, c in read_files(box, snap["files"]).items() if p.startswith(CHARTS[app][0] + "/")}
+    if any(p.startswith(CHARTS[app].dir + "/") for p in paths):
+        charts = {p: c for p, c in read_files(box, snap["files"]).items() if p.startswith(CHARTS[app].dir + "/")}
         try:
             rendered = "\nRendered Kubernetes change (helm template):\n```diff\n" + rendered_changes(app, charts) + "\n```"
         except ValueError as e:
@@ -227,7 +238,7 @@ def describe_change(tool_call, state, runtime) -> str:
     text = last_check((state or {}).get("messages"))
     status = text if checked_id(text) else ("NOT CHECKED: the tool will refuse; ask for check_change first."
                                            if text is None else f"CHECKS DID NOT PASS (the tool will refuse):\n{text}")
-    return (f"Open a PR on {os.environ.get('GITOPS_REPO', 'sre-gitops')}: {a.get('title', '')}\n\n{status}")
+    return (f"Open a PR on {PROJECT.gitops_repo}: {a.get('title', '')}\n\n{status}")
 
 
 # --- GitHub side ---
@@ -249,7 +260,7 @@ async def conflicts(gh: httpx.AsyncClient, base: str, paths: list[str]) -> str |
 @tool
 async def check_change(app: App) -> str:
     """Check the change you made in the sandbox working copy (/app/work/repo) BEFORE proposing it:
-    the changed files must stay inside this app's source (src/<app>/) or chart; the app's tests run
+    the changed files must stay inside this app's source directory or chart; the app's tests run
     if its code changed; the chart is rendered and schema-checked if it changed; and an open PR for
     the same files makes it a DUPLICATE. Returns READY (with the diff and results) or what failed.
     Call it again after every edit; propose_change_pr only accepts the change last checked READY."""
@@ -262,7 +273,7 @@ async def check_change(app: App) -> str:
             return (f"DUPLICATE: incident {other} already has a {app} change waiting for human approval. "
                     f"Do NOT call propose_change_pr; report that incident as your result.")
         try:
-            async with httpx.AsyncClient(base_url=f"{GITHUB_API}/repos/{os.environ['GITOPS_REPO']}",
+            async with httpx.AsyncClient(base_url=f"{GITHUB_API}/repos/{PROJECT.gitops_repo}",
                                          headers=github_headers(), timeout=30) as gh:
                 if why := await conflicts(gh, snap["base"], [p for _s, p in snap["files"]]):
                     return f"DUPLICATE: {why}. Do NOT call propose_change_pr; report this as your result."
@@ -290,11 +301,11 @@ async def propose_change_pr(app: App, title: str, body: str, runtime: ToolRuntim
     except ValueError as e:
         return f"ERROR: {e}. No PR was opened."
     tid = thread_id()
-    repo, branch = os.environ["GITOPS_REPO"], f"sre-agent/{app}-code-{tid.replace('-', '')[:8]}"
-    if any(p.startswith(f"src/{app}/") for p in contents):
+    repo, branch = PROJECT.gitops_repo, f"sre-agent/{app}-code-{tid.replace('-', '')[:8]}"
+    if CHARTS[app].source and any(p.startswith(f"{CHARTS[app].source}/") for p in contents):
         body += (f"\n\n## After merge\nThe running image does not change by itself: build it with "
                  f"`scripts/build-image.sh {app}` and set the printed tag as `image.tag` in "
-                 f"`{CHARTS[app][0]}/values.yaml`.")
+                 f"`{CHARTS[app].dir}/values.yaml`.")
     body = f"{body}\n\nGenerated by sre-agent (remediation-agent), thread {tid}."
     owner = repo.split("/")[0]
     async with httpx.AsyncClient(base_url=f"{GITHUB_API}/repos/{repo}", headers=github_headers(), timeout=30) as gh:
@@ -339,3 +350,54 @@ async def pending_change_for(app: str, own: str) -> str | None:
     except Exception:  # noqa: BLE001
         log.warning("pending-change lookup failed", exc_info=True)
     return None
+
+
+PROMPT = (
+    "You make and prove a fix that a single Helm values change cannot: an app's code, chart "
+    "templates, or several chart files. You work in your own sandbox: `execute` runs shell "
+    "commands there (working directory /app/work) and the file tools read and edit its files. "
+    "Start with `git clone -q --depth 1 https://github.com/{repo}.git repo`, then follow your skill: "
+    "code-fix-pr for app code, chart-change-pr for charts. Reproduce the failure first, keep the "
+    "change minimal, and call check_change(app) until it is READY before propose_change_pr. If "
+    "check_change returns DUPLICATE, do not propose: return the existing fix. Return the PR URL, or "
+    "the reason no PR was opened."
+)
+
+
+def build_agent(kit: Kit, calls: int, sandbox=None):
+    """Its own deep agent (a subagent spec cannot have its own backend): the default backend is the
+    thread's sandbox pod, so `execute` and the file tools work there; skills come from the Store.
+    No `task` tool: a general-purpose sub-subagent on the same sandbox is cost without benefit."""
+    from deepagents import FilesystemPermission, create_deep_agent  # noqa: PLC0415
+    from deepagents.backends import CompositeBackend, StoreBackend  # noqa: PLC0415
+    return create_deep_agent(
+        model=kit.model,
+        name="remediation-agent",
+        tools=[check_change, propose_change_pr],
+        system_prompt=PROMPT.format(repo=PROJECT.gitops_repo),
+        skills=["/agent/remediation-skills/"],
+        middleware=[*kit.middleware(calls), HideTools({"task"}), ReleaseSandbox()],
+        backend=CompositeBackend(default=sandbox or SANDBOX,
+                                 routes={"/agent/": StoreBackend(namespace=lambda _rt: kit.context_ns)}),
+        permissions=[FilesystemPermission(operations=["write"], paths=["/agent/**"], mode="deny")],
+        interrupt_on={"propose_change_pr": {"allowed_decisions": ["approve", "edit", "reject"],
+                                            "description": describe_change}},
+    )
+
+
+def plugin(project_, settings: dict) -> Plugin:
+    apps = ", ".join(c.name + (f" (code: {c.source})" if c.source else "") for c in project_.charts.values())
+
+    def subagent(kit: Kit) -> dict:
+        return {
+            "name": "remediation-agent",
+            "description": ("Use when one values change cannot fix it: a bug in an app's code, a chart "
+                            "template, several chart files, or a chart upgrade, of a fixable chart "
+                            f"({apps}). Works in a sandbox pod: reproduces the failure, fixes it, runs "
+                            "the tests and opens a PR after human approval. Give it the app, the evidence "
+                            "(error/stack trace lines, failing endpoint or rendered field), the suspect "
+                            "commit and files."),
+            "runnable": build_agent(kit, settings.get("calls", 35)),
+        }
+
+    return Plugin(name="remediation", subagents=[subagent])

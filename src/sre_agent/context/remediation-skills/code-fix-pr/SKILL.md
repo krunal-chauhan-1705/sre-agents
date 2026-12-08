@@ -1,6 +1,6 @@
 ---
 name: code-fix-pr
-description: How to fix a bug in an app's code (src/<app>/ in the sre-gitops checkout) inside your sandbox - reproduce it with a failing test, make the smallest fix, prove it with the tests, and propose it with propose_change_pr. Use when the diagnosis points into the app's code.
+description: How to fix a bug in an app's code (its source directory in the GitOps repo) inside your sandbox - reproduce it with a failing test, make the smallest fix, prove it with the tests, and propose it with propose_change_pr. Use when the diagnosis points into the app's code.
 ---
 
 # Fix an app's code in the sandbox
@@ -12,9 +12,10 @@ file tools read and edit its files. Nothing you do here touches the cluster or G
 ## 1. Get the code
 
 - The working copy is `/app/work/repo` (clone it as your prompt says if it is not there).
-- `cd repo/src/<app>`: read `README.md` first (endpoints, config, how it talks to other
-  services), then only the code the evidence points at.
-- `git -C repo log --oneline -5 -- src/<app>` and `git -C repo show <sha> -- src/<app>` show the
+- `<source>` below is the app's source directory in the repo (the apps catalog in the delegation,
+  or ask: the main agent knows it). `cd repo/<source>`: read `README.md` first (endpoints,
+  config, how it talks to other services), then only the code the evidence points at.
+- `git -C repo log --oneline -5 -- <source>` and `git -C repo show <sha> -- <source>` show the
   suspect commit from the diagnosis.
 - Install the app's dependencies once: `pip install -q -r requirements.txt`.
 

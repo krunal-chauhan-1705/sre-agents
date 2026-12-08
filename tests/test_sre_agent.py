@@ -10,12 +10,13 @@ from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 
-from sre_agent import tools
+from sre_agent import github, helm, project
+from sre_agent.plugins import helm_repair as tools
 from deepagents.backends.utils import create_file_data
 
 from sre_agent.agent import CONTEXT_NS, DiagnosisResult, build_agent, context_files
-from sre_agent.tools import check_fix, fix_diff, validate_fix
-from sre_agent.webhook import render_alert, thread_id_for
+from sre_agent.plugins.helm_repair import check_fix, fix_diff, validate_fix
+from sre_agent.plugins.alertmanager import render_alert, thread_id_for
 
 VALUES = "image:\n  tag: latest\nfaultInjection:\n  failEvery: 3\n"
 PAYLOAD = {
@@ -146,7 +147,7 @@ def test_graph_runs_to_structured_diagnosis(monkeypatch):
 
 
 def test_fix_pr_pauses_for_human_with_diff(monkeypatch, repo):
-    monkeypatch.setattr(tools, "GITOPS_DIR", repo)
+    monkeypatch.setattr(project, "GITOPS_DIR", repo)
     new = VALUES.replace("failEvery: 3", "failEvery: 0")
     graph = make_graph(
         monkeypatch,
@@ -168,14 +169,13 @@ def test_fix_pr_pauses_for_human_with_diff(monkeypatch, repo):
 
 def test_gitops_mount_follows_git_sync_symlink_swaps(tmp_path, monkeypatch):
     """git-sync layout: /git/.worktrees/<sha>/ + /git/main -> current. Reads must see new commits."""
-    from sre_agent.agent import GitSyncBackend
+    from sre_agent.plugins.gitops import GitSyncBackend
     for sha, every in (("aaa", 3), ("bbb", 0)):
         d = tmp_path / ".worktrees" / sha / "charts/apps/pulsar"
         d.mkdir(parents=True)
         (d / "values.yaml").write_text(f"faultInjection:\n  failEvery: {every}\n")
     (tmp_path / "main").symlink_to(".worktrees/aaa")
-    monkeypatch.setattr(tools, "GITOPS_DIR", tmp_path / "main")
-    monkeypatch.setattr("sre_agent.agent.GITOPS_DIR", tmp_path / "main")
+    monkeypatch.setattr(project, "GITOPS_DIR", tmp_path / "main")
     backend = GitSyncBackend(root_dir=tmp_path / "main", virtual_mode=True)  # built once, like the graph
 
     def read() -> str:
@@ -243,7 +243,7 @@ def _hitl_thread(status="interrupted"):
 
 def test_slack_approval_card(monkeypatch):
     import json
-    from sre_agent import slack
+    from sre_agent.plugins import slack
 
     monkeypatch.setenv("CHAT_UI_URL", "http://localhost:3000")
     it = slack.pending_interrupt(_hitl_thread())
@@ -259,7 +259,7 @@ def test_slack_approval_card(monkeypatch):
 
 
 def test_slack_approvers_and_results(monkeypatch):
-    from sre_agent import slack
+    from sre_agent.plugins import slack
 
     monkeypatch.setenv("SLACK_APPROVER_IDS", "U1, U2")
     assert slack.is_approver("U2") and not slack.is_approver("U3")
@@ -272,7 +272,7 @@ def test_slack_approvers_and_results(monkeypatch):
 
 def test_slack_stale_click_is_refused_without_resuming(monkeypatch):
     import asyncio
-    from sre_agent import slack
+    from sre_agent.plugins import slack
 
     class FakeClient:
         def __init__(self, thread):
@@ -299,7 +299,7 @@ def test_slack_stale_click_is_refused_without_resuming(monkeypatch):
 
 def test_slack_is_off_without_tokens(monkeypatch):
     import asyncio
-    from sre_agent import slack
+    from sre_agent.plugins import slack
 
     monkeypatch.setenv("SLACK_SOCKET_MODE", "true")
     monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
@@ -324,7 +324,7 @@ def test_claude_model_uses_effort_native_output_and_fallback(monkeypatch):
 def test_fix_pending_suppresses_rediagnosis_for_a_while():
     from datetime import datetime, timedelta, timezone
 
-    from sre_agent.webhook import fix_pending
+    from sre_agent.plugins.alertmanager import fix_pending
     now = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
     t = {"updated_at": "2026-11-25T11:55:00Z", "values": {"structured_response": {"pr_url": "https://x/pull/1"}}}
     assert fix_pending(t, now)
@@ -395,20 +395,20 @@ def test_reviewer_is_assigned_and_requested_unless_author(monkeypatch):
     monkeypatch.setenv("PR_REVIEWERS", "alice")
     calls = []
     gh = fake_github([], [], "", calls)
-    assert "review requested alice" in asyncio.run(tools.add_reviewers(gh, {"number": 5, "user": {"login": "bot"}}))
+    assert "review requested alice" in asyncio.run(github.add_reviewers(gh, {"number": 5, "user": {"login": "bot"}}))
     calls.clear()
-    out = asyncio.run(tools.add_reviewers(gh, {"number": 5, "user": {"login": "Alice"}}))  # PAT owner = reviewer
+    out = asyncio.run(github.add_reviewers(gh, {"number": 5, "user": {"login": "Alice"}}))  # PAT owner = reviewer
     assert "assigned alice" in out and not any(p.endswith("/requested_reviewers") for _, p in calls)
 
 
 def test_priority_drives_the_instructions():
-    from sre_agent.webhook import priority
+    from sre_agent.plugins.alertmanager import priority
     info = {**PAYLOAD, "alerts": [{**a, "labels": {**a["labels"], "severity": "info"}} for a in PAYLOAD["alerts"]]}
     mixed = {**PAYLOAD, "alerts": [*info["alerts"], {**PAYLOAD["alerts"][0], "labels": {"severity": "critical"}}]}
     assert priority(info) == "info" and priority(mixed) == "critical" and priority({"alerts": []}) == "warning"
     text = render_alert(info)
     assert "Priority: info." in text and "Do NOT delegate to a fix agent" in text
-    assert "helm-repair-agent" in render_alert(mixed) and "remediation-agent" in render_alert(mixed)
+    assert "hand the fix to the fix agent" in render_alert(mixed)
 
 
 def test_pending_approval_in_another_incident_is_a_duplicate():
@@ -428,7 +428,7 @@ def test_pending_approval_in_another_incident_is_a_duplicate():
 
 
 def test_validate_fix_reports_duplicates(monkeypatch, repo):
-    monkeypatch.setattr(tools, "GITOPS_DIR", repo)
+    monkeypatch.setattr(project, "GITOPS_DIR", repo)
 
     async def dup(file_path, new_content):
         return "PR #7 already open for x"
@@ -439,7 +439,7 @@ def test_validate_fix_reports_duplicates(monkeypatch, repo):
 
 
 def test_slack_diagnosis_before_card_and_pr_link_after():
-    from sre_agent import slack
+    from sre_agent.plugins import slack
     body = ("## Alert\nAppErrorLogs\n\n## Root cause\nfailEvery set to 3 in b82b825\n\n"
             "## Evidence\n- loki: 32 tracebacks\n\n## Change\n`faultInjection.failEvery: 3 -> 0`\n\n## Rollback\nRevert.")
     it = {"value": {"action_requests": [{"name": "propose_fix_pr", "args": {"body": body}}]}}
@@ -472,7 +472,7 @@ def test_rendered_change_puts_workloads_first_and_collapses_label_noise():
     before["StatefulSet/loki"] = obj("StatefulSet", "loki", "3.6.80", "grafana/loki:3.6.80")
     after = {f"ConfigMap/c{i}": obj("ConfigMap", f"c{i}", "3.6.8") for i in range(8)}
     after["StatefulSet/loki"] = obj("StatefulSet", "loki", "3.6.8", "grafana/loki:3.6.8")
-    lines = tools.diff_objects(before, after)
+    lines = helm.diff_objects(before, after)
     assert lines[0] == "~ StatefulSet/loki"                       # the workload leads
     assert any("+" in l and "grafana/loki:3.6.8" in l for l in lines[:6])
     assert not any("app.kubernetes.io/version" in l for l in lines)  # no label diff lines
@@ -501,30 +501,67 @@ def test_chart_values_reads_upstream_and_nested_defaults(tmp_path):
     (wrapper / "charts").mkdir()
     subprocess.run(["helm", "package", str(up), "-d", str(wrapper / "charts")], check=True, capture_output=True)
     root = tmp_path / "repo"
-    out = tools.chart_values_text("loki", "singleBinary.resources", root=root)
+    out = helm.chart_values_text("loki", "singleBinary.resources", root=root)
     assert "under `loki.singleBinary.resources`" in out and "memory: 1Gi" in out
-    nested = tools.chart_values_text("loki", "cache", root=root)
+    nested = helm.chart_values_text("loki", "cache", root=root)
     assert "under `loki.cache`" in nested and "enabled: false" in nested and "64Mi" in nested  # parent override wins
     with pytest.raises(ValueError, match="no key 'nope'"):
-        tools.chart_values_text("loki", "nope", root=root)
+        helm.chart_values_text("loki", "nope", root=root)
     # an app chart without dependencies: its own values are the current values
     _chart(root / "charts/apps/pulsar", "pulsar", {"faultInjection": {"failEvery": 0}})
-    own = tools.chart_values_text("pulsar", "faultInjection", root=root)
+    own = helm.chart_values_text("pulsar", "faultInjection", root=root)
     assert "these ARE the current values" in own and "failEvery: 0" in own
     shutil.rmtree(tmp_path)
 
 
-def test_context_has_no_hardcoded_workloads_or_values():
-    """Skills guide the flow; workloads, datasource UIDs and values are looked up live."""
+def test_harness_has_no_project_specifics():
+    """The harness (core context, plugins' code) is shared by every project: workloads, charts,
+    namespaces and values live in the project dir or are looked up live."""
     import re
-    text = "\n".join(v for k, v in context_files().items() if k != "/skills/apps-catalog/SKILL.md")  # the one place apps are named
-    for word in ("pulsar", "voyager", "loadgen", "aftds3eabe7eoa", "afsy81ikodqm8d", "5001", "5050"):
+    from pathlib import Path
+    from sre_agent.agent import CONTEXT_DIR
+    src = Path(__file__).parents[1] / "src/sre_agent"
+    text = "\n".join(f.read_text() for f in [*CONTEXT_DIR.rglob("*.md"), *src.rglob("*.py")])
+    for word in ("pulsar", "voyager", "loadgen", "aftds3eabe7eoa", "afsy81ikodqm8d", "5001", "5050",
+                 "sre-gitops", "krunal", "minikube", "o11y"):
         assert word not in text, word
-    assert not re.search(r"\b\d+(Mi|Gi)\b", text), re.search(r"\b\d+(Mi|Gi)\b", text)
+    md = "\n".join(f.read_text() for f in CONTEXT_DIR.rglob("*.md"))
+    assert not re.search(r"\b\d+(Mi|Gi)\b", md), re.search(r"\b\d+(Mi|Gi)\b", md)
+
+
+def test_project_context_is_layered_on_the_harness():
+    files = context_files()
+    assert "/AGENTS.md" in files and "/PROJECT.md" in files and "/memory/gitops.md" in files
+    assert "/skills/apps-catalog/SKILL.md" in files and "/skills/diagnose-workload/SKILL.md" in files
+
+
+def test_plugins_switch_features_on_and_off(monkeypatch):
+    """Dropping a plugin from project.yaml removes its subagent; the rest still wires up."""
+    from sre_agent import plugins
+    from sre_agent.project import PROJECT
+    only = [p for p in plugins.load(PROJECT) if p.name != "remediation"]
+    model = FakeToolModel(messages=iter([]))
+    graph = build_agent(model, model, tools=[], enabled=only)
+    task = graph.nodes["tools"].bound.tools_by_name["task"]
+    assert "helm-repair-agent" in task.description and "remediation-agent" not in task.description
+    graph = build_agent(model, model, tools=[], enabled=[p for p in only if p.name not in ("helm_repair", "gitops")])
+    names = set(graph.nodes["tools"].bound.tools_by_name)
+    assert "recent_changes" not in names and "helm-repair-agent" not in names
+
+
+def test_project_loads_from_any_directory(tmp_path):
+    from sre_agent.project import load
+    (tmp_path / "context").mkdir()
+    (tmp_path / "context/PROJECT.md").write_text("## p\n")
+    (tmp_path / "project.yaml").write_text(
+        "name: other\ngitops_repo: acme/gitops\ncharts:\n  api: {dir: deploy/api, namespace: prod, source: services/api}\n"
+        "plugins:\n  gitops: {}\n")
+    p = load(tmp_path)
+    assert p.charts["api"].source == "services/api" and list(p.plugins) == ["gitops"]
 
 
 def test_vcluster_fixtures_only_for_names_that_exist():
-    from sre_agent import vcluster_test as vt
+    from sre_agent.plugins.helm_repair import vcluster_test as vt
     deploy = {"kind": "Deployment", "metadata": {"name": "grafana"}, "spec": {"template": {"spec": {
         "containers": [{"env": [{"valueFrom": {"secretKeyRef": {"name": "grafana-admin", "key": "admin-user"}}},
                                 {"valueFrom": {"secretKeyRef": {"name": "grafana-admin", "key": "admin-password"}}}],
@@ -543,7 +580,7 @@ def test_vcluster_fixtures_only_for_names_that_exist():
 
 
 def test_vcluster_job_is_fixed_and_credential_free():
-    from sre_agent import vcluster_test as vt
+    from sre_agent.plugins.helm_repair import vcluster_test as vt
     cm, job = vt.job_manifests("test-pulsar-1", "pulsar", "charts/apps/pulsar", "default", b"tgz", "")
     pod = job["spec"]["template"]["spec"]
     assert job["metadata"]["namespace"] == cm["metadata"]["namespace"] == "sbx"
@@ -556,7 +593,7 @@ def test_vcluster_job_is_fixed_and_credential_free():
 
 
 def test_vcluster_result_parsing_and_messages():
-    from sre_agent import vcluster_test as vt
+    from sre_agent.plugins.helm_repair import vcluster_test as vt
     logs = "=== HELM\nRelease \"pulsar\" installed\n=== WORKLOADS\npulsar 1/1\nSRE_TEST_RESULT status=PASSED seconds=34"
     assert vt.parse_result(logs) == ("PASSED", 34)
     assert vt.parse_result("garbage") == ("UNAVAILABLE", None)
@@ -569,7 +606,7 @@ def test_vcluster_result_parsing_and_messages():
 def test_chart_tarball_swaps_in_the_proposal(repo):
     import io
     import tarfile as tf
-    from sre_agent import vcluster_test as vt
+    from sre_agent.plugins.helm_repair import vcluster_test as vt
     new = VALUES.replace("failEvery: 3", "failEvery: 0")
     data = vt.chart_tarball("pulsar", "charts/apps/pulsar/values.yaml", new, root=repo)
     with tf.open(fileobj=io.BytesIO(data)) as t:
@@ -579,8 +616,8 @@ def test_chart_tarball_swaps_in_the_proposal(repo):
 
 def test_verdict_from_history_gates_and_labels_the_card(monkeypatch, repo):
     from langchain_core.messages import AIMessage, ToolMessage
-    from sre_agent import vcluster_test as vt
-    monkeypatch.setattr(tools, "GITOPS_DIR", repo)
+    from sre_agent.plugins.helm_repair import vcluster_test as vt
+    monkeypatch.setattr(project, "GITOPS_DIR", repo)
     f, new = "charts/apps/pulsar/values.yaml", VALUES.replace("failEvery: 3", "failEvery: 0")
     args = {"app": "pulsar", "file_path": f, "new_content": new}
     def history(verdict):
@@ -623,7 +660,7 @@ class LocalBox:
 def workcopy(tmp_path, monkeypatch):
     """A git checkout like the agent's /app/work/repo, with app code and its chart."""
     import subprocess
-    from sre_agent import remediation
+    from sre_agent.plugins import remediation
     repo = tmp_path / "repo"
     (repo / "src/voyager").mkdir(parents=True)
     (repo / "src/voyager/app.py").write_text("def journey(r):\n    return r['pulse_rate']\n")
@@ -639,7 +676,7 @@ def workcopy(tmp_path, monkeypatch):
 
 
 def test_snapshot_sees_the_change_and_its_id_follows_the_content(workcopy):
-    from sre_agent import remediation as rm
+    from sre_agent.plugins import remediation as rm
     box = LocalBox(workcopy.parent)
     assert rm.snapshot(box)["files"] == []
     (workcopy / "src/voyager/app.py").write_text("def journey(r):\n    return r.get('pulse_rate')\n")
@@ -657,7 +694,7 @@ def test_snapshot_sees_the_change_and_its_id_follows_the_content(workcopy):
 
 
 def test_change_paths_stay_inside_the_apps_own_dirs():
-    from sre_agent.remediation import allowed_dirs, path_problem
+    from sre_agent.plugins.remediation import allowed_dirs, path_problem
     assert allowed_dirs("voyager") == ["charts/apps/voyager/", "src/voyager/"]
     assert allowed_dirs("loki") == ["charts/infra/loki/"]                       # infra charts: no source
     assert path_problem("voyager", [("M", "src/voyager/app.py"), ("M", "charts/apps/voyager/values.yaml")]) is None
@@ -669,7 +706,7 @@ def test_change_paths_stay_inside_the_apps_own_dirs():
 
 def test_run_checks_runs_the_apps_tests_only_when_its_code_changed():
     from types import SimpleNamespace
-    from sre_agent.remediation import run_checks
+    from sre_agent.plugins.remediation import run_checks
     seen = []
 
     class Box:
@@ -686,7 +723,7 @@ def test_run_checks_runs_the_apps_tests_only_when_its_code_changed():
 
 
 def test_remediation_pr_pauses_for_human_with_the_checked_change(monkeypatch, workcopy):
-    from sre_agent import remediation as rm
+    from sre_agent.plugins import remediation as rm
     box = LocalBox(workcopy.parent)
     monkeypatch.setattr(rm, "SANDBOX", box)
     monkeypatch.setattr(rm, "run_checks", lambda *_a, **_k: (True, ["PASS tests src/voyager: 3 passed"]))
@@ -714,7 +751,7 @@ def test_remediation_pr_pauses_for_human_with_the_checked_change(monkeypatch, wo
 
 def test_propose_change_pr_refuses_unchecked_or_edited_changes(monkeypatch, workcopy):
     from types import SimpleNamespace
-    from sre_agent import remediation as rm
+    from sre_agent.plugins import remediation as rm
     from langchain_core.messages import ToolMessage
     box = LocalBox(workcopy.parent)
     monkeypatch.setattr(rm, "SANDBOX", box)
@@ -727,16 +764,37 @@ def test_propose_change_pr_refuses_unchecked_or_edited_changes(monkeypatch, work
 
 
 def test_slack_card_names_the_app_for_a_code_change():
-    from sre_agent.slack import target
+    from sre_agent.plugins.slack import target
     assert target({"args": {"file_path": "charts/apps/pulsar/values.yaml"}}) == "charts/apps/pulsar/values.yaml"
     assert target({"args": {"app": "voyager", "title": "t"}}) == "voyager (code/chart change)"
 
 
 def test_remediation_agent_gets_the_sandbox_shell():
-    from sre_agent.agent import build_remediation_agent
-    from sre_agent.remediation import ThreadSandbox
-    graph = build_remediation_agent(FakeToolModel(messages=iter([])), [], sandbox=ThreadSandbox())  # no cluster I/O
+    from sre_agent.agent import CONTEXT_NS, ModelDeadline
+    from sre_agent.plugins import Kit
+    from sre_agent.plugins.remediation import ThreadSandbox, build_agent
+    kit = Kit(model=FakeToolModel(messages=iter([])), fallback=[], deadline=ModelDeadline, context_ns=CONTEXT_NS)
+    graph = build_agent(kit, 35, sandbox=ThreadSandbox())  # no cluster I/O
     tools_node = graph.nodes["tools"].bound
     names = set(tools_node.tools_by_name)
     assert {"execute", "check_change", "propose_change_pr", "read_file", "edit_file"} <= names
     assert "propose_fix_pr" not in names and "validate_fix" not in names
+    assert "task" in names  # registered by Deep Agents, but HideTools keeps it from the model
+
+
+
+def test_hide_tools_keeps_task_from_the_remediation_model():
+    """Deep Agents registers `task` (a general-purpose sub-subagent); HideTools removes it from
+    every model call and refuses it if called anyway."""
+    from types import SimpleNamespace
+    from sre_agent.plugins import HideTools
+    hide = HideTools({"task"})
+    tools = [SimpleNamespace(name=n) for n in ("task", "execute", "check_change")]
+    req = SimpleNamespace(tools=tools, override=lambda tools: tools)
+
+    async def handler(tools):
+        return [t.name for t in tools]
+    assert asyncio.run(hide.awrap_model_call(req, handler)) == ["execute", "check_change"]
+    call = SimpleNamespace(tool_call={"name": "task", "id": "1", "args": {}})
+    out = asyncio.run(hide.awrap_tool_call(call, None))
+    assert "not available" in out.content

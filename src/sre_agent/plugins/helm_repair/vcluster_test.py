@@ -1,8 +1,8 @@
-"""test_in_vcluster: install a proposed chart change into the throwaway vcluster `sbx` before a PR.
+"""test_in_vcluster: install a proposed chart change into a throwaway vcluster before a PR.
 
-Path 1 of the sandbox design: the agent's worker (ServiceAccount sre-agent-queue, Role
-sre-agent-vcluster-tests in ns sbx) creates a ConfigMap + Job in ns sbx on the REAL cluster. The
-Job mounts Secret vc-sbx (kubeconfig of the vcluster, written there by vCluster) and runs a FIXED
+The agent's worker (its ServiceAccount needs a Role for Jobs/ConfigMaps/pod logs in `namespace`)
+creates a ConfigMap + Job in `namespace` on the REAL cluster. The Job mounts the vcluster's
+kubeconfig Secret (`kubeconfig_secret`, written there by vCluster) and runs a FIXED
 script: unpack the exact chart validate_fix checked (proposed file swapped in), create fixture
 Secrets/ConfigMaps, `helm upgrade --install --wait` into the vcluster, report, clean up. The model
 only supplies the file content; image, script and mounts are fixed here.
@@ -23,18 +23,23 @@ import yaml
 from langchain.tools import tool
 from langgraph.config import get_config
 
-from sre_agent.tools import CHARTS, GITOPS_DIR, App, _helm_template, _objects, api_url, check_fix
+from sre_agent import project
+from sre_agent.helm import _helm_template, _objects
+from sre_agent.progress import post_progress
+from sre_agent.project import CHARTS, PROJECT, App
 
 log = logging.getLogger(__name__)
 
-NAMESPACE = "sbx"                                  # where the Job runs (real cluster)
-KUBECONFIG_SECRET = "vc-sbx"                       # written by vCluster (exportKubeConfig)
-IMAGE = os.environ.get("VCLUSTER_TEST_IMAGE", "alpine/k8s:1.30.14")   # kubectl + helm
+# project.yaml: plugins.helm_repair.vcluster_test
+SETTINGS = (PROJECT.plugins.get("helm_repair") or {}).get("vcluster_test") or {}
+NAMESPACE = SETTINGS.get("namespace", "sbx")                         # where the Job runs (real cluster)
+KUBECONFIG_SECRET = SETTINGS.get("kubeconfig_secret", "vc-sbx")      # written by vCluster (exportKubeConfig)
+IMAGE = SETTINGS.get("image", "alpine/k8s:1.30.14")                  # kubectl + helm
 HELM_TIMEOUT = 180                                 # helm --wait, seconds
 JOB_DEADLINE = 300                                 # whole Job, seconds
 K8S = "https://kubernetes.default.svc"
 SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
-PROMETHEUS = os.environ.get("PROMETHEUS_URL", "http://prometheus-server.o11y.svc.cluster.local")
+PROMETHEUS = SETTINGS.get("prometheus_url")   # to see which Secrets/ConfigMaps exist (fixtures); unset = none
 
 # Fixed test script (sh). Args: release namespace chart_dir helm_timeout
 SCRIPT = r"""#!/bin/sh
@@ -69,8 +74,8 @@ exit 0
 
 def chart_tarball(app: str, file_path: str, new_content: str, root=None) -> bytes:
     """The chart validate_fix rendered, with the proposed file swapped in, as chart.tgz."""
-    root = root or GITOPS_DIR
-    chart_dir = CHARTS[app][0]
+    root = root or project.GITOPS_DIR
+    chart_dir = CHARTS[app].dir
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for f in sorted((root / chart_dir).rglob("*")):
@@ -177,7 +182,7 @@ def excerpt(logs: str, max_lines: int = 45) -> str:
 
 def slack_text(stage: str, app: str, file_path: str, status: str = "", seconds=None, details: str = "") -> str:
     if stage == "start":
-        return (f":test_tube: *Testing the fix in vcluster `sbx`* before proposing it: "
+        return (f":test_tube: *Testing the fix in vcluster `{NAMESPACE}`* before proposing it: "
                 f"`helm upgrade --install {app}` with the proposed `{file_path}`, waiting up to {HELM_TIMEOUT}s for every workload to be Ready.")
     took = f" in {seconds}s" if seconds is not None else ""
     if status == "PASSED":
@@ -186,15 +191,6 @@ def slack_text(stage: str, app: str, file_path: str, status: str = "", seconds=N
         return (f":x: *vcluster test FAILED*{took}: this change will not be proposed as-is.\n"
                 f"```{details[:2500]}```")
     return f":warning: *vcluster test could not run* ({details[:300]}); the fix will be marked NOT TESTED on the approval card."
-
-
-async def post_progress(thread_id: str, text: str, mark: str | None = None) -> None:
-    """Best effort: the API pod posts it in the incident's Slack thread (only it holds Slack)."""
-    try:
-        async with httpx.AsyncClient(timeout=10) as c:
-            await c.post(f"{api_url()}/progress", json={"thread_id": thread_id, "text": text, "mark": mark})
-    except Exception:  # noqa: BLE001 - progress messages must never break a run
-        log.warning("could not post progress for %s", thread_id, exc_info=True)
 
 
 async def _k8s(c: httpx.AsyncClient, method: str, path: str, **kw):
@@ -207,6 +203,8 @@ async def _k8s(c: httpx.AsyncClient, method: str, path: str, **kw):
 async def _existing(namespace: str) -> set[tuple[str, str]]:
     """Secret/ConfigMap names in the real namespace, from kube-state-metrics (names only)."""
     found: set[tuple[str, str]] = set()
+    if not PROMETHEUS:
+        return found
     async with httpx.AsyncClient(timeout=15) as c:
         for kind, metric, label in (("Secret", "kube_secret_info", "secret"), ("ConfigMap", "kube_configmap_info", "configmap")):
             r = await c.get(f"{PROMETHEUS}/api/v1/query", params={"query": f'{metric}{{namespace="{namespace}"}}'})
@@ -216,7 +214,7 @@ async def _existing(namespace: str) -> set[tuple[str, str]]:
 
 
 async def run_test(app: str, file_path: str, new_content: str) -> dict:
-    chart_dir, namespace = CHARTS[app]
+    chart_dir, namespace = CHARTS[app].dir, CHARTS[app].namespace
     tgz = await asyncio.to_thread(chart_tarball, app, file_path, new_content)
 
     def render():  # the proposed chart, as helm will install it
@@ -224,7 +222,7 @@ async def run_test(app: str, file_path: str, new_content: str) -> dict:
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             chart = Path(tmp) / app
-            shutil.copytree(GITOPS_DIR / chart_dir, chart)
+            shutil.copytree(project.GITOPS_DIR / chart_dir, chart)
             (chart / Path(file_path).relative_to(chart_dir)).write_text(new_content)
             return list(_objects(_helm_template(chart, app, namespace)).values())
 
@@ -298,19 +296,20 @@ def card_line(verdict) -> str:
         return ":warning: NOT TESTED in vcluster (no test ran for this exact change)"
     status, seconds = verdict
     took = f" in {seconds}s" if seconds is not None else ""
-    return {"PASSED": f":white_check_mark: Tested in vcluster sbx: PASSED{took} (every workload Ready)",
-            "FAILED": f":x: Tested in vcluster sbx: FAILED{took} (the PR tool will refuse this)",
+    return {"PASSED": f":white_check_mark: Tested in vcluster {NAMESPACE}: PASSED{took} (every workload Ready)",
+            "FAILED": f":x: Tested in vcluster {NAMESPACE}: FAILED{took} (the PR tool will refuse this)",
             }.get(status, ":warning: NOT TESTED: the vcluster test could not run")
 
 
 @tool
 async def test_in_vcluster(app: App, file_path: str, new_content: str) -> str:
-    """Install the proposed change into the throwaway vcluster `sbx` and wait until every workload
+    """Install the proposed change into the throwaway vcluster and wait until every workload
     is Ready (helm upgrade --install --wait). Call it after validate_fix returns VALID, with the
     same arguments you will give propose_fix_pr. PASSED: propose it. FAILED: read the errors, fix
     the draft and validate + test again, or report that no working fix was found. UNAVAILABLE:
     the test could not run; you may still propose (the card says NOT TESTED). Takes up to ~5 min."""
     try:
+        from sre_agent.plugins.helm_repair import check_fix  # noqa: PLC0415 (circular at import)
         await asyncio.to_thread(check_fix, app, file_path, new_content)
     except ValueError as e:
         return f"INVALID: {e}. Fix the draft and run validate_fix first."

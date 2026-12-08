@@ -17,7 +17,7 @@ vcluster (admin there, nothing else: never the real cluster). The working copy i
 - Render it as ArgoCD does: `helm template <app> repo/<chart dir> -n <namespace>`. Find the field
   the evidence points at (e.g. a probe path, port, env name) and the template line that produces it.
 - `git -C repo log --oneline -5 -- <chart dir>` and `git -C repo show <sha>` for the suspect commit.
-- Compare with what the app really does: its source `repo/src/<app>/` (README, code) is the truth
+- Compare with what the app really does: its source directory in the repo (README, code) is the truth
   for endpoints, ports and env names.
 
 ## 2. Fix it, minimally

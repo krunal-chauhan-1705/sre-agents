@@ -1,0 +1,38 @@
+# The sre-demo project: a minikube cluster managed by ArgoCD from sre-gitops.
+# Everything project-specific lives here and in context/; the harness (src/sre_agent) is shared.
+# Select a project with SRE_PROJECT=<dir name under projects/> or SRE_PROJECT_DIR=<any dir>.
+name: sre-demo
+gitops_repo: krunal-chauhan-1705/sre-gitops    # GitHub owner/repo the fix PRs go to (env GITOPS_REPO overrides)
+
+# The ONLY charts a fix PR may touch. The agent's own runtime (sre-agent, mcp-*) is deliberately
+# absent: it must never be able to widen its own access. `source` = the app's code, if in the repo.
+charts:
+  pulsar:     {dir: charts/apps/pulsar, namespace: default, source: src/pulsar}
+  voyager:    {dir: charts/apps/voyager, namespace: default, source: src/voyager}
+  grafana:    {dir: charts/infra/grafana, namespace: o11y}
+  loki:       {dir: charts/infra/loki, namespace: o11y}
+  prometheus: {dir: charts/infra/prometheus, namespace: o11y}   # includes Alertmanager
+  fluent-bit: {dir: charts/infra/fluent-bit, namespace: o11y}
+
+# Model calls per run (cost caps). A diagnosis takes ~15-25 main calls.
+limits: {main: 40}
+
+# Features. Remove a block to switch the feature off; each name is a module in sre_agent/plugins/
+# (or a full module path for an external plugin).
+plugins:
+  alertmanager: {}                 # POST /alertmanager -> one run per incident
+  slack: {}                        # incident threads, approval cards, progress (tokens via env)
+  grafana:                         # Prometheus + Loki through the Grafana MCP (URL via env GRAFANA_MCP_URL)
+    drop_tools: [query_loki_patterns, query_loki_stats, analyze_loki_labels]
+  gitops: {}                       # /gitops/ checkout (git-sync), recent_changes, chart_values
+  helm_repair:                     # helm-repair-agent: one values change -> PR
+    calls: 15
+    vcluster_test:                 # install the change in a throwaway vcluster before the card
+      namespace: sbx
+      kubeconfig_secret: vc-sbx
+      image: alpine/k8s:1.30.14
+      prometheus_url: http://prometheus-server.o11y.svc.cluster.local
+  remediation:                     # remediation-agent: code / templates / several files, in a sandbox
+    calls: 35
+    namespace: agent-sandboxes
+    warmpool: sre-code

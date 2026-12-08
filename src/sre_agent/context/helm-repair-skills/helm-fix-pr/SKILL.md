@@ -21,11 +21,11 @@ description: How to write the minimal Helm values change and the PR for it with 
      waiting for approval in another incident (one fault often raises several alerts). Stop:
      do not call `propose_fix_pr`; report the existing fix.
    - `INVALID ... NO EFFECT`: the key path is wrong (usually missing the chart-name nesting in
-     `charts/infra/*`). Fix it and validate again.
+     wrapper charts). Fix it and validate again.
    - `INVALID ... does not render`: fix the YAML/values and validate again.
    Stop after 3 failed validations and report why instead of proposing.
 4. Call `test_in_vcluster` with the same arguments. It installs the chart with your change into
-   the throwaway vcluster `sbx` and waits for every workload to be Ready (up to ~5 min); the SRE
+   a throwaway vcluster and waits for every workload to be Ready (up to ~5 min); the SRE
    team sees "testing" and the result in Slack.
    - `PASSED`: go on to step 5.
    - `FAILED`: the output has the helm error, events and pod logs. If they show your change is
