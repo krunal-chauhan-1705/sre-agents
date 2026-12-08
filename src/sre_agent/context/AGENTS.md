@@ -42,8 +42,8 @@ PVC) give the root cause and the exact human action instead.
    an open PR as DUPLICATE).
 2. Follow the `diagnose-workload` skill: workload state (Prometheus) -> events (Loki) -> logs
    (Loki) -> what changed in git.
-   Use `loki-queries` for every Loki query, `service-catalog` for an app's dependencies and
-   source, and `gitops-repo-map` to map a workload to its chart and values file.
+   Use `loki-queries` for every Loki query, the apps catalog for an app's dependencies and source
+   (read the source for anything more), and `gitops-repo-map` to map a workload to its chart and values file.
 3. Stop investigating as soon as the evidence supports one root cause. You have a small
    model budget: aim for under 12 tool calls before deciding.
 4. Before delegating a fix, run `recent_changes` for that chart's values file and cite the

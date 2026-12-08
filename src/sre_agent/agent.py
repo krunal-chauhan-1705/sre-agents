@@ -184,7 +184,7 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = ()):
         model=model,
         tools=[*tools, recent_changes, chart_values],
         system_prompt=SYSTEM_PROMPT,
-        memory=["/agent/AGENTS.md"],
+        memory=["/agent/AGENTS.md", "/agent/apps-catalog.md"],
         skills=["/agent/skills/"],
         # Raw schema: langchain picks per call, native for Claude (profile above), tool-call for
         # models without native support (the OpenRouter fallback).
@@ -230,9 +230,12 @@ async def make_graph(config: RunnableConfig, runtime: ServerRuntime):
     """Graph factory; the server calls it per run, so build once per process."""
     global _graph
     if _graph is None:
-        # ponytail: upserts only; a deleted skill lingers in the store until removed by hand
-        for key, content in (await asyncio.to_thread(context_files)).items():
+        files = await asyncio.to_thread(context_files)
+        for key, content in files.items():
             await runtime.store.aput(CONTEXT_NS, key, create_file_data(content))
+        for item in await runtime.store.asearch(CONTEXT_NS, limit=1000):  # drop files removed from the image
+            if item.key not in files:
+                await runtime.store.adelete(CONTEXT_NS, item.key)
         model = os.environ["MODEL"]
         fallbacks = [chat_model(m) for m in os.environ.get("MODEL_FALLBACKS", "").split(",") if m]
         _graph = build_agent(chat_model(model), chat_model(os.environ.get("FIX_MODEL") or model),

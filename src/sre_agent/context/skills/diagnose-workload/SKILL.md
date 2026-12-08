@@ -71,7 +71,7 @@ and `chart_values` for keys/defaults that are not in our values file.
 ## Cross-service rule
 
 A service failing with 5xx because of something it calls is a symptom. Find what it calls in
-its catalog entry (`service-catalog`: `depends_on`); without an entry, in its chart
+the apps catalog (`/agent/apps-catalog.md`, in your memory); for an app not listed, in its chart
 (`grep -i "url\|host\|endpoint" <chart dir>/values.yaml` and its templates' env). Then check
 that upstream service's state, logs and recent changes before blaming the caller. The chart
 you fix is the upstream's, not the caller's.
