@@ -13,6 +13,9 @@ dependencies = [
   "pyyaml",
   "slack-bolt>=1.30",
   "aiohttp",          # slack-bolt async Socket Mode transport
+  # remediation-agent's sandbox: agent-sandbox SDK + its Deep Agents backend (not on PyPI; pins deepagents <0.8)
+  "k8s-agent-sandbox[grpc]==1.0.13",
+  "deepagents-k8s-agent-sandbox @ git+https://github.com/kubernetes-sigs/agent-sandbox.git@v1.0.13#subdirectory=clients/integrations/deepagents",
 ]
 
 [build-system]

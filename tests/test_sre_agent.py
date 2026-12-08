@@ -151,7 +151,7 @@ def test_fix_pr_pauses_for_human_with_diff(monkeypatch, repo):
     graph = make_graph(
         monkeypatch,
         AIMessage(content="", tool_calls=[{"name": "task", "id": "c1", "args": {
-            "subagent_type": "fix-agent", "description": "pulsar failEvery 3 -> 0"}}]),
+            "subagent_type": "helm-repair-agent", "description": "pulsar failEvery 3 -> 0"}}]),
         AIMessage(content="", tool_calls=[{"name": "propose_fix_pr", "id": "c2", "args": {
             "app": "pulsar", "file_path": "charts/apps/pulsar/values.yaml", "new_content": new,
             "title": "fix(pulsar): disable fault injection", "body": "b"}}]),
@@ -407,8 +407,8 @@ def test_priority_drives_the_instructions():
     mixed = {**PAYLOAD, "alerts": [*info["alerts"], {**PAYLOAD["alerts"][0], "labels": {"severity": "critical"}}]}
     assert priority(info) == "info" and priority(mixed) == "critical" and priority({"alerts": []}) == "warning"
     text = render_alert(info)
-    assert "Priority: info." in text and "Do NOT delegate to fix-agent" in text
-    assert "hand the fix to fix-agent" in render_alert(mixed)
+    assert "Priority: info." in text and "Do NOT delegate to a fix agent" in text
+    assert "helm-repair-agent" in render_alert(mixed) and "remediation-agent" in render_alert(mixed)
 
 
 def test_pending_approval_in_another_incident_is_a_duplicate():
@@ -596,3 +596,143 @@ def test_verdict_from_history_gates_and_labels_the_card(monkeypatch, repo):
         state = {"messages": history("FAILED in 9s\nboom")}
     out = asyncio.run(tools.propose_fix_pr.coroutine(app="pulsar", file_path=f, new_content=new, title="t", body="b", runtime=RT()))
     assert out.startswith("No PR opened: this exact change FAILED its vcluster test")
+
+
+# --- remediation-agent (sandbox) ---
+
+class LocalBox:
+    """Stands in for the sandbox pod: runs commands with sh on this machine, inside a temp dir."""
+
+    def __init__(self, cwd):
+        self.cwd = cwd
+
+    def execute(self, command, *, timeout=None):
+        import subprocess
+        from types import SimpleNamespace
+        r = subprocess.run(["sh", "-c", command], cwd=self.cwd, capture_output=True, text=True, timeout=60)
+        return SimpleNamespace(output=r.stdout + r.stderr, exit_code=r.returncode)
+
+    def download_files(self, paths):
+        from types import SimpleNamespace
+        from pathlib import Path
+        return [SimpleNamespace(path=p, content=Path(p).read_bytes() if Path(p).is_file() else None,
+                                error=None if Path(p).is_file() else "file_not_found") for p in paths]
+
+
+@pytest.fixture
+def workcopy(tmp_path, monkeypatch):
+    """A git checkout like the agent's /app/work/repo, with app code and its chart."""
+    import subprocess
+    from sre_agent import remediation
+    repo = tmp_path / "repo"
+    (repo / "src/voyager").mkdir(parents=True)
+    (repo / "src/voyager/app.py").write_text("def journey(r):\n    return r['pulse_rate']\n")
+    (repo / "charts/apps/voyager").mkdir(parents=True)
+    (repo / "charts/apps/voyager/values.yaml").write_text("replicaCount: 1\n")
+    (repo / "charts/apps/pulsar").mkdir(parents=True)
+    (repo / "charts/apps/pulsar/values.yaml").write_text("replicaCount: 1\n")
+    for cmd in (["git", "init", "-q"], ["git", "add", "-A"],
+                ["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "base"]):
+        subprocess.run(cmd, cwd=repo, check=True)
+    monkeypatch.setattr(remediation, "REPO", str(repo))
+    return repo
+
+
+def test_snapshot_sees_the_change_and_its_id_follows_the_content(workcopy):
+    from sre_agent import remediation as rm
+    box = LocalBox(workcopy.parent)
+    assert rm.snapshot(box)["files"] == []
+    (workcopy / "src/voyager/app.py").write_text("def journey(r):\n    return r.get('pulse_rate')\n")
+    (workcopy / "src/voyager/test_app.py").write_text("def test_x():\n    pass\n")
+    snap = rm.snapshot(box)
+    assert snap["files"] == [("M", "src/voyager/app.py"), ("A", "src/voyager/test_app.py")]
+    assert "+    return r.get('pulse_rate')" in snap["patch"] and len(snap["change_id"]) == 12
+    assert rm.read_files(box, snap["files"])["src/voyager/app.py"].endswith("r.get('pulse_rate')\n")
+    (workcopy / "src/voyager/app.py").write_text("def journey(r):\n    return 42\n")
+    assert rm.snapshot(box)["change_id"] != snap["change_id"]   # an edit after the check is noticed
+
+
+def test_change_paths_stay_inside_the_apps_own_dirs():
+    from sre_agent.remediation import allowed_dirs, path_problem
+    assert allowed_dirs("voyager") == ["charts/apps/voyager/", "src/voyager/"]
+    assert allowed_dirs("loki") == ["charts/infra/loki/"]                       # infra charts: no source
+    assert path_problem("voyager", [("M", "src/voyager/app.py"), ("M", "charts/apps/voyager/values.yaml")]) is None
+    assert "outside" in path_problem("voyager", [("M", "charts/apps/pulsar/values.yaml")])
+    assert "outside" in path_problem("voyager", [("M", "charts/infra/sre-agent/values.yaml")])
+    assert "outside" in path_problem("voyager", [("M", "src/voyager/../../apps/x.yaml")])
+    assert "no changes" in path_problem("voyager", [])
+
+
+def test_run_checks_runs_the_apps_tests_only_when_its_code_changed():
+    from types import SimpleNamespace
+    from sre_agent.remediation import run_checks
+    seen = []
+
+    class Box:
+        def execute(self, command, timeout=None):
+            seen.append(command)
+            failing = "pytest" in command
+            return SimpleNamespace(output="1 failed, 2 passed" if failing else "Valid: 2", exit_code=1 if failing else 0)
+
+    ok, lines = run_checks(Box(), "voyager", ["src/voyager/app.py"], repo="/r")
+    assert not ok and lines[0].startswith("FAIL tests src/voyager") and len(seen) == 1
+    seen.clear()
+    ok, lines = run_checks(Box(), "voyager", ["charts/apps/voyager/templates/deployment.yaml"], repo="/r")
+    assert ok and "kubeconform" in seen[0] and lines[0].startswith("PASS helm template")
+
+
+def test_remediation_pr_pauses_for_human_with_the_checked_change(monkeypatch, workcopy):
+    from sre_agent import remediation as rm
+    box = LocalBox(workcopy.parent)
+    monkeypatch.setattr(rm, "SANDBOX", box)
+    monkeypatch.setattr(rm, "run_checks", lambda *_a, **_k: (True, ["PASS tests src/voyager: 3 passed"]))
+
+    async def no_pending(*_a):
+        return None
+    monkeypatch.setattr(rm, "pending_change_for", no_pending)
+    (workcopy / "src/voyager/app.py").write_text("def journey(r):\n    return r.get('pulse_rate')\n")
+    change_id = rm.snapshot(box)["change_id"]
+    graph = make_graph(
+        monkeypatch,
+        AIMessage(content="", tool_calls=[{"name": "task", "id": "c1", "args": {
+            "subagent_type": "remediation-agent", "description": "voyager KeyError in journey"}}]),
+        AIMessage(content="", tool_calls=[{"name": "check_change", "id": "c2", "args": {"app": "voyager"}}]),
+        AIMessage(content="", tool_calls=[{"name": "propose_change_pr", "id": "c3", "args": {
+            "app": "voyager", "title": "fix(voyager): tolerate missing pulse_rate", "body": "b"}}]),
+    )
+    out = asyncio.run(graph.ainvoke({"messages": [{"role": "user", "content": "alert"}]}))
+    (intr,) = out["__interrupt__"]
+    (req,) = intr.value["action_requests"]
+    assert req["name"] == "propose_change_pr"
+    assert req["description"].splitlines()[2] == f"READY (change {change_id})"   # what the human approves
+    assert "+    return r.get('pulse_rate')" in req["description"]
+
+
+def test_propose_change_pr_refuses_unchecked_or_edited_changes(monkeypatch, workcopy):
+    from types import SimpleNamespace
+    from sre_agent import remediation as rm
+    from langchain_core.messages import ToolMessage
+    box = LocalBox(workcopy.parent)
+    monkeypatch.setattr(rm, "SANDBOX", box)
+    (workcopy / "src/voyager/app.py").write_text("x = 1\n")
+    call = lambda msgs: asyncio.run(rm.propose_change_pr.coroutine(  # noqa: E731
+        app="voyager", title="t", body="b", runtime=SimpleNamespace(state={"messages": msgs})))
+    assert "Run check_change first" in call([])
+    stale = ToolMessage(content="READY (change 000000000000)\n...", tool_call_id="x", name="check_change")
+    assert "changed after check_change" in call([stale])
+
+
+def test_slack_card_names_the_app_for_a_code_change():
+    from sre_agent.slack import target
+    assert target({"args": {"file_path": "charts/apps/pulsar/values.yaml"}}) == "charts/apps/pulsar/values.yaml"
+    assert target({"args": {"app": "voyager", "title": "t"}}) == "voyager (code/chart change)"
+
+
+def test_remediation_agent_gets_the_sandbox_shell():
+    from sre_agent.agent import build_remediation_agent
+    from sre_agent.remediation import ThreadSandbox
+    graph = build_remediation_agent(FakeToolModel(messages=iter([])), [], sandbox=ThreadSandbox())  # no cluster I/O
+    tools_node = graph.nodes["tools"].bound
+    names = set(tools_node.tools_by_name)
+    assert {"execute", "check_change", "propose_change_pr", "read_file", "edit_file"} <= names
+    assert "propose_fix_pr" not in names and "validate_fix" not in names

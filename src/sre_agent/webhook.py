@@ -69,11 +69,12 @@ def render_alert(payload: dict) -> str:
     if len(alerts) > MAX_ALERTS:
         lines.append(f"- ... and {len(alerts) - MAX_ALERTS} more alerts in this group")
     if priority(payload) == "info":
-        lines.append("Priority info: quick triage only (at most 4 tool calls). Do NOT delegate to fix-agent "
+        lines.append("Priority info: quick triage only (at most 4 tool calls). Do NOT delegate to a fix agent "
                      "and do not open a PR. Say whether a human needs to act, and when.")
     else:
-        lines.append("Diagnose the root cause. If it is a Helm values problem in a fixable chart, "
-                     "hand the fix to fix-agent.")
+        lines.append("Diagnose the root cause. If it is one Helm values change in a fixable chart, hand the "
+                     "fix to helm-repair-agent; if it is app code, a chart template or several files, to "
+                     "remediation-agent.")
     return "\n".join(lines)
 
 

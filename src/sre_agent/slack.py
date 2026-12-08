@@ -32,12 +32,18 @@ def chat_ui_link(thread_id: str) -> str:
 
 
 def pending_interrupt(thread: dict) -> dict | None:
-    """The pending HITL interrupt (propose_fix_pr approval) on a thread, if any (IF-08)."""
+    """The pending HITL interrupt (propose_fix_pr / propose_change_pr approval) on a thread, if any (IF-08)."""
     for items in (thread.get("interrupts") or {}).values():
         for it in items:
             if isinstance(it.get("value"), dict) and it["value"].get("action_requests"):
                 return it
     return None
+
+
+def target(req: dict) -> str:
+    """What the card is about: the file (helm-repair-agent) or the app (remediation-agent)."""
+    a = req.get("args") or {}
+    return a.get("file_path") or (f"{a['app']} (code/chart change)" if a.get("app") else "?")
 
 
 def approval_blocks(thread_id: str, interrupt: dict) -> list[dict]:
@@ -52,7 +58,7 @@ def approval_blocks(thread_id: str, interrupt: dict) -> list[dict]:
     value = json.dumps({"thread_id": thread_id, "interrupt_id": interrupt.get("id")})
     blocks = [
         {"type": "section", "text": {"type": "mrkdwn",
-                                     "text": f":raised_hand: *Approval needed* for `{req['args'].get('file_path', '?')}`"}},
+                                     "text": f":raised_hand: *Approval needed* for `{target(req)}`"}},
         {"type": "section", "text": {"type": "mrkdwn", "text": shown[:2900]}},  # Slack caps a section at 3000
         {"type": "actions", "block_id": "decision", "elements": [
             {"type": "button", "style": "primary", "text": {"type": "plain_text", "text": "Approve"},
@@ -68,7 +74,7 @@ def approval_blocks(thread_id: str, interrupt: dict) -> list[dict]:
 
 def diagnosis_text(interrupt: dict) -> str | None:
     """The diagnosis to read BEFORE deciding: Root cause / Evidence / Change from the proposed PR
-    body (the fix-agent's helm-fix-pr template), i.e. exactly what the PR will say."""
+    body (the PR template of the fix agent's skill), i.e. exactly what the PR will say."""
     body = interrupt["value"]["action_requests"][0]["args"].get("body", "")
     keep = [f"*{t.strip()}*\n{x.strip()}" for t, _, x in (s.partition("\n") for s in re.split(r"(?m)^## ", body))
             if t.strip() in ("Root cause", "Evidence", "Change") and x.strip()]

@@ -1,5 +1,6 @@
-"""sre_agent: diagnoses Alertmanager alerts for pulsar/voyager and, through the fix-agent
-subagent, proposes a Helm values fix as a PR on sre-gitops (behind human approval).
+"""sre_agent: diagnoses Alertmanager alerts and proposes the fix as a PR on sre-gitops (behind
+human approval) through one of two subagents: helm-repair-agent (one Helm values change) or
+remediation-agent (app code / chart templates / several files, worked out in a sandbox pod).
 
 Served by the LangGraph Agent Server. AGENTS.md and skills ship in the image (context/)
 and are upserted into the Store at startup, so the agent reads them through StoreBackend.
@@ -23,6 +24,7 @@ from langgraph_sdk.runtime import ServerRuntime
 from pydantic import BaseModel, Field
 
 from sre_agent.mcp import load_tools
+from sre_agent.remediation import SANDBOX, ReleaseSandbox, check_change, describe_change, propose_change_pr
 from sre_agent.tools import GITOPS_DIR, chart_values, describe_fix, propose_fix_pr, recent_changes, validate_fix_tool
 from sre_agent.vcluster_test import post_progress, test_in_vcluster
 
@@ -68,7 +70,7 @@ class DiagnosisResult(BaseModel):
     affected: list[str] = Field(description='e.g. "default/deployment/pulsar"')
     suspected_change: str | None = Field(description="commit sha + file, if found")
     fix: FixProposal | None
-    pr_url: str | None = Field(description="ONLY the URL returned by propose_fix_pr, else null")
+    pr_url: str | None = Field(description="ONLY the PR URL a fix subagent returned (propose_fix_pr / propose_change_pr), else null")
 
 
 SYSTEM_PROMPT = (
@@ -78,9 +80,11 @@ SYSTEM_PROMPT = (
 )
 
 MODEL_CALL_DEADLINE = 120  # seconds for one whole model call, streaming included
-# Cost cap: model calls per run. A scenario takes ~15-25 main calls and ~5 fix-agent calls; a run
-# that hits the cap ends without a diagnosis (Slack says so) instead of looping on paid tokens.
-MAIN_CALL_LIMIT, FIX_CALL_LIMIT = 40, 15
+# Cost cap: model calls per run. A scenario takes ~15-25 main calls and ~5 helm-repair-agent calls; a
+# run that hits the cap ends without a diagnosis (Slack says so) instead of looping on paid tokens.
+# A sandbox fix (clone, reproduce, fix, test) needs more turns.
+MAIN_CALL_LIMIT, FIX_CALL_LIMIT, REMEDIATION_CALL_LIMIT = 40, 15, 35
+FIX_AGENTS = ("helm-repair-agent", "remediation-agent")
 
 
 class ModelDeadline(AgentMiddleware):
@@ -119,16 +123,17 @@ class Fallback(AgentMiddleware):
 
 
 class AnnounceDiagnosis(AgentMiddleware):
-    """When the main agent hands a fix to fix-agent, post its diagnosis (root cause, evidence,
-    change) to the incident's Slack thread first, so the SRE team reads it before the vcluster
-    test and the approval card."""
+    """When the main agent hands a fix to a fix subagent, post its diagnosis (root cause, evidence,
+    change) to the incident's Slack thread first, so the SRE team reads it before the tests and
+    the approval card."""
 
     async def awrap_tool_call(self, request, handler):
         tc = request.tool_call
-        if tc.get("name") == "task" and (tc.get("args") or {}).get("subagent_type") == "fix-agent":
+        agent = (tc.get("args") or {}).get("subagent_type")
+        if tc.get("name") == "task" and agent in FIX_AGENTS:
             thread_id = str(get_config()["configurable"]["thread_id"])
             text = (tc["args"].get("description") or "")[:2800]
-            await post_progress(thread_id, f":mag: *Diagnosis* (handing the fix to fix-agent)\n{text}", mark="diag_posted")
+            await post_progress(thread_id, f":mag: *Diagnosis* (handing the fix to {agent})\n{text}", mark="diag_posted")
         return await handler(request)
 
 
@@ -143,7 +148,7 @@ class PlainToolText(AgentMiddleware):
             msg.content = "\n".join(b["text"] for b in content)
         return msg
 
-FIX_AGENT_PROMPT = (
+HELM_REPAIR_PROMPT = (
     "You turn a finished diagnosis into ONE minimal Helm values change. Follow your helm-fix-pr "
     "skill: read the current file under /gitops/, draft the change in /drafts/, check it with "
     "validate_fix until it is VALID, then install it in the throwaway vcluster with test_in_vcluster "
@@ -153,6 +158,17 @@ FIX_AGENT_PROMPT = (
     "DUPLICATE, another incident already fixed or is fixing this file: do not propose; return the "
     "existing fix (PR link or incident) as your result. Change only the keys "
     "the fix needs. Return the PR URL, or the reason no PR was opened."
+)
+
+REMEDIATION_PROMPT = (
+    "You make and prove a fix that a single Helm values change cannot: app code under src/<app>/, "
+    "chart templates, or several chart files. You work in your own sandbox: `execute` runs shell "
+    "commands there (working directory /app/work) and the file tools read and edit its files. "
+    "Start with `git clone -q --depth 1 https://github.com/{repo}.git repo`, then follow your skill: "
+    "code-fix-pr for app code, chart-change-pr for charts. Reproduce the failure first, keep the "
+    "change minimal, and call check_change(app) until it is READY before propose_change_pr. If "
+    "check_change returns DUPLICATE, do not propose: return the existing fix. Return the PR URL, or "
+    "the reason no PR was opened."
 )
 
 
@@ -176,7 +192,27 @@ def chat_model(name: str):
                       base_url="https://openrouter.ai/api/v1", timeout=120, max_retries=2)
 
 
-def build_agent(model, fix_model, tools: list, fallbacks: list = ()):
+def build_remediation_agent(model, fallback: list, sandbox=SANDBOX):
+    """Its own deep agent (a subagent spec cannot have its own backend): the default backend is
+    the thread's sandbox pod, so `execute` and the file tools work there; skills come from the Store."""
+    repo = os.environ.get("GITOPS_REPO", "krunal-chauhan-1705/sre-gitops")
+    return create_deep_agent(
+        model=model,
+        name="remediation-agent",
+        tools=[check_change, propose_change_pr],
+        system_prompt=REMEDIATION_PROMPT.format(repo=repo),
+        skills=["/agent/remediation-skills/"],
+        middleware=[ModelCallLimitMiddleware(run_limit=REMEDIATION_CALL_LIMIT), *fallback, ModelDeadline(),
+                    ReleaseSandbox()],
+        backend=CompositeBackend(default=sandbox,
+                                 routes={"/agent/": StoreBackend(namespace=lambda _rt: CONTEXT_NS)}),
+        permissions=[FilesystemPermission(operations=["write"], paths=["/agent/**"], mode="deny")],
+        interrupt_on={"propose_change_pr": {"allowed_decisions": ["approve", "edit", "reject"],
+                                            "description": describe_change}},
+    )
+
+
+def build_agent(model, fix_model, tools: list, fallbacks: list = (), sandbox=SANDBOX):
     """Pure wiring, no I/O: unit-tested with a fake model."""
     fallback = [Fallback(fallbacks[0])] if fallbacks else []  # ponytail: first fallback only
     readonly_repo = [FilesystemPermission(operations=["write"], paths=["/agent/**", "/gitops/**"], mode="deny")]
@@ -202,13 +238,13 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = ()):
         ),
         permissions=readonly_repo,
         subagents=[{
-            "name": "fix-agent",
-            "description": ("Proposes the Helm values fix as a PR on sre-gitops once the root cause "
+            "name": "helm-repair-agent",
+            "description": ("Proposes ONE Helm values change as a PR on sre-gitops once the root cause "
                             "is a value in one of the fixable charts: pulsar, voyager (charts/apps/) or "
                             "grafana, loki, prometheus, fluent-bit (charts/infra/). Give it the chart, "
                             "file, the exact key path and old -> new value, and the evidence. A human "
                             "approves the PR."),
-            "system_prompt": FIX_AGENT_PROMPT,
+            "system_prompt": HELM_REPAIR_PROMPT,
             "model": fix_model,
             "middleware": [ModelCallLimitMiddleware(run_limit=FIX_CALL_LIMIT), *fallback, ModelDeadline()],
             "tools": [chart_values, validate_fix_tool, test_in_vcluster, propose_fix_pr],
@@ -219,6 +255,14 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = ()):
                             FilesystemPermission(operations=["write"], paths=["/**"], mode="deny")],
             "interrupt_on": {"propose_fix_pr": {"allowed_decisions": ["approve", "edit", "reject"],
                                                 "description": describe_fix}},
+        }, {
+            "name": "remediation-agent",
+            "description": ("Fixes what one values change cannot, in a sandbox pod: a bug in an app's "
+                            "code (src/<app>/: pulsar, voyager), a chart template, or several chart "
+                            "files of a fixable chart. It reproduces the failure, fixes it, runs the "
+                            "tests and opens a PR after human approval. Give it the app, the evidence "
+                            "(error/stack trace lines, failing endpoint), the suspect commit and files."),
+            "runnable": build_remediation_agent(fix_model, fallback, sandbox),
         }],
     )
 

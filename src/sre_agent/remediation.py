@@ -1,0 +1,338 @@
+"""remediation-agent: fixes that need more than one Helm values change (app code under src/<app>/,
+chart templates, several chart files), made and proven inside an agent-sandbox pod.
+
+The sandbox is only a workshop: one pod per incident thread (claimed from the warm pool, labelled
+with the thread id), no GitHub token, no real-cluster credentials (only the throwaway vcluster's).
+This module runs in the agent's worker: it reads the change out of the sandbox, checks it, and
+opens the PR behind human approval. Like propose_fix_pr, the model chooses the content and this
+code chooses where it may go (allow-listed directories of one app).
+"""
+import asyncio
+import base64
+import logging
+import os
+import re
+import shlex
+
+import httpx
+from deepagents.backends.sandbox import BaseSandbox
+from langchain.agents.middleware import AgentMiddleware
+from langchain.tools import ToolRuntime, tool
+from langgraph.config import get_config
+from langgraph_sdk import get_client
+
+from sre_agent.tools import CHARTS, GITHUB_API, App, add_reviewers, api_url, github_headers, rendered_changes
+
+log = logging.getLogger(__name__)
+
+NAMESPACE = os.environ.get("SANDBOX_NAMESPACE", "agent-sandboxes")
+WARMPOOL = os.environ.get("SANDBOX_WARMPOOL", "sre-code")
+TTL = 2 * 3600                 # a claim left behind (run abandoned at the approval card) is deleted after this
+EXEC_TIMEOUT = 300             # seconds per command unless the agent asks for more (sandboxd caps it)
+REPO = "/app/work/repo"        # where the skills tell the agent to clone sre-gitops
+MAX_FILES, MAX_DIFF_LINES = 10, 400
+SCOPE_LABEL = "deepagents.agents.x-k8s.io/thread"   # K8sAgentSandbox.from_labels_scope's label
+
+
+def thread_id() -> str:
+    return str(get_config()["configurable"]["thread_id"])
+
+
+class ThreadSandbox(BaseSandbox):
+    """The current incident thread's sandbox, claimed on first use. The claim carries the thread
+    id as a label, so a run resumed by another worker process (after the approval card) finds the
+    same pod and the same working copy."""
+
+    def __init__(self):
+        self._boxes = {}
+
+    def _client(self):
+        from k8s_agent_sandbox import SandboxClient  # noqa: PLC0415 (loads kube config: not at import)
+        from k8s_agent_sandbox.models import SandboxdInClusterConnectionConfig  # noqa: PLC0415
+        return SandboxClient(connection_config=SandboxdInClusterConnectionConfig(mode="in-cluster-pod-ip"))
+
+    def box(self, tid: str | None = None):
+        tid = tid or thread_id()
+        if tid not in self._boxes:
+            from deepagents_k8s_agent_sandbox import K8sAgentSandbox  # noqa: PLC0415
+            from deepagents_k8s_agent_sandbox.settings import K8sAgentSandboxSettings  # noqa: PLC0415
+            settings = K8sAgentSandboxSettings(warmpool=WARMPOOL, namespace=NAMESPACE, shutdown_after_seconds=TTL,
+                                               labels={"app.kubernetes.io/managed-by": "sre-agent"})
+            self._boxes[tid] = K8sAgentSandbox.from_labels_scope(self._client(), settings, scope={"thread": tid})
+        return self._boxes[tid]
+
+    @property
+    def id(self) -> str:
+        return f"{NAMESPACE}/thread-{thread_id()}"
+
+    def execute(self, command: str, *, timeout: int | None = None):
+        return self.box().execute(command, timeout=timeout or EXEC_TIMEOUT)
+
+    def upload_files(self, files):
+        return self.box().upload_files(files)
+
+    def download_files(self, paths):
+        return self.box().download_files(paths)
+
+    def release(self, tid: str) -> None:
+        """Delete the thread's claim(s); the controller deletes the pod and its workspace."""
+        self._boxes.pop(tid, None)
+        client = self._client()
+        for claim in client.list_all_sandboxes(namespace=NAMESPACE, label_selector=f"{SCOPE_LABEL}={tid}"):
+            client.delete_sandbox(claim, namespace=NAMESPACE)
+
+
+SANDBOX = ThreadSandbox()
+
+
+class ReleaseSandbox(AgentMiddleware):
+    """When remediation-agent finishes (PR opened, rejected, or gave up), free its sandbox. A run
+    paused at the approval card does not finish, so the sandbox stays for the approval."""
+
+    async def aafter_agent(self, state, runtime):
+        tid = thread_id()
+        try:
+            await asyncio.to_thread(SANDBOX.release, tid)
+        except Exception:  # noqa: BLE001 (TTL deletes it anyway)
+            log.warning("could not release the sandbox of thread %s", tid, exc_info=True)
+
+
+# --- reading and checking the change (pure helpers take the box, so tests use a local shell) ---
+
+def allowed_dirs(app: str) -> list[str]:
+    chart_dir = CHARTS[app][0]
+    return [f"{chart_dir}/"] + ([f"src/{app}/"] if chart_dir.startswith("charts/apps/") else [])
+
+
+def _run(box, command: str) -> str:
+    r = box.execute(command)
+    if r.exit_code != 0:
+        raise ValueError(f"`{command[:80]}` failed ({r.exit_code}): {r.output.strip()[-600:]}")
+    return r.output
+
+
+def snapshot(box, repo: str | None = None) -> dict:
+    """The working copy's change vs its checkout: files, patch, a change id over the patch."""
+    repo = repo or REPO
+    q = shlex.quote(repo)
+    r = box.execute(f"test -d {q}/.git")
+    if r.exit_code != 0:
+        raise ValueError(f"no git checkout at {repo}: clone the repo there first")
+    _run(box, f"git -C {q} add -A")
+    names = _run(box, f"git -C {q} diff --cached --name-status --no-renames")
+    files = [tuple(line.split("\t", 1)) for line in names.splitlines() if "\t" in line]
+    return {
+        "files": files,  # [(status A/M/D, path)]
+        "base": _run(box, f"git -C {q} rev-parse HEAD").strip(),
+        "patch": _run(box, f"git -C {q} diff --cached"),
+        "change_id": _run(box, f"git -C {q} diff --cached | sha256sum").split()[0][:12],
+    }
+
+
+def path_problem(app: str, files: list[tuple[str, str]]) -> str | None:
+    dirs = allowed_dirs(app)
+    if not files:
+        return f"no changes in {REPO} (edit the files there first)"
+    if len(files) > MAX_FILES:
+        return f"{len(files)} files changed; at most {MAX_FILES} per fix"
+    for _status, path in files:
+        if ".." in path or not any(path.startswith(d) for d in dirs):
+            return f"{path} is outside what a {app} fix may change ({', '.join(dirs)})"
+    return None
+
+
+def run_checks(box, app: str, paths: list[str], repo: str | None = None) -> tuple[bool, list[str]]:
+    """Deterministic gates, run in the sandbox: the app's tests if its code changed, the rendered
+    chart against the Kubernetes schemas if the chart changed."""
+    repo, lines, ok = repo or REPO, [], True
+    if any(p.startswith(f"src/{app}/") for p in paths):
+        d = shlex.quote(f"{repo}/src/{app}")
+        r = box.execute(f"cd {d} && pip install -q -r requirements.txt >/dev/null 2>&1; "
+                        f"python -m pytest -q >/tmp/pytest.log 2>&1; rc=$?; tail -15 /tmp/pytest.log; exit $rc")
+        ok &= r.exit_code == 0
+        last = r.output.strip().splitlines()[-1] if r.output.strip() else "no output"
+        lines.append(f"{'PASS' if r.exit_code == 0 else 'FAIL'} tests src/{app}: {last}")
+        if r.exit_code:
+            lines.append(r.output.strip()[-1500:])
+    chart_dir, ns = CHARTS[app]
+    if any(p.startswith(f"{chart_dir}/") for p in paths):
+        c = shlex.quote(f"{repo}/{chart_dir}")
+        r = box.execute(f"helm template {app} {c} -n {ns} >/tmp/rendered.yaml 2>/tmp/helm.log || "
+                        f"{{ cat /tmp/helm.log; exit 1; }}; kubeconform -strict -summary -ignore-missing-schemas /tmp/rendered.yaml")
+        ok &= r.exit_code == 0
+        lines.append(f"{'PASS' if r.exit_code == 0 else 'FAIL'} helm template + kubeconform {chart_dir}: "
+                     + r.output.strip()[-700:])
+    return ok, lines
+
+
+def read_files(box, files: list[tuple[str, str]], repo: str | None = None) -> dict[str, str | None]:
+    """path -> new content (None = deleted)."""
+    repo = repo or REPO
+    out = {p: None for s, p in files if s == "D"}
+    want = [p for s, p in files if s != "D"]
+    for p, resp in zip(want, box.download_files([f"{repo}/{p}" for p in want]), strict=True):
+        if resp.error or resp.content is None:
+            raise ValueError(f"cannot read {p} from the sandbox: {resp.error}")
+        try:
+            out[p] = resp.content.decode()
+        except UnicodeDecodeError:
+            raise ValueError(f"{p} is not a text file; binary changes are not allowed") from None
+    return out
+
+
+def check_text(box, app: str) -> tuple[str, dict]:
+    """check_change's whole answer (also what the approval card shows), and the snapshot."""
+    snap = snapshot(box)
+    if why := path_problem(app, snap["files"]):
+        return f"INVALID: {why}", snap
+    patch_lines = snap["patch"].splitlines()
+    if len(patch_lines) > MAX_DIFF_LINES:
+        return f"INVALID: the diff has {len(patch_lines)} lines; at most {MAX_DIFF_LINES}. Make a smaller change.", snap
+    paths = [p for _s, p in snap["files"]]
+    ok, checks = run_checks(box, app, paths)
+    rendered = ""
+    if any(p.startswith(CHARTS[app][0] + "/") for p in paths):
+        charts = {p: c for p, c in read_files(box, snap["files"]).items() if p.startswith(CHARTS[app][0] + "/")}
+        try:
+            rendered = "\nRendered Kubernetes change (helm template):\n```diff\n" + rendered_changes(app, charts) + "\n```"
+        except ValueError as e:
+            ok, rendered = False, f"\nFAIL rendered change: {e}"
+    head = (f"READY (change {snap['change_id']})" if ok else f"FAILED (change {snap['change_id']}): fix it and check again")
+    return (f"{head}\nFiles: {', '.join(f'{s} {p}' for s, p in snap['files'])}\nChecks:\n" + "\n".join(checks)
+            + f"\nDiff:\n```diff\n{snap['patch'].strip()}\n```" + rendered), snap
+
+
+def last_check(messages) -> str | None:
+    """The latest check_change answer in this agent's message history."""
+    for m in reversed(messages or []):
+        name = getattr(m, "name", None) or (m.get("name") if isinstance(m, dict) else None)
+        if name == "check_change":
+            content = getattr(m, "content", None) or (m.get("content") if isinstance(m, dict) else "")
+            return content if isinstance(content, str) else str(content)
+    return None
+
+
+def checked_id(text: str | None) -> str | None:
+    m = re.match(r"READY \(change ([0-9a-f]{12})\)", text or "")
+    return m.group(1) if m else None
+
+
+def describe_change(tool_call, state, runtime) -> str:
+    """HITL description: the last check_change result (diff, test and schema results), so what the
+    human approves is the checked change, not the model's summary. No sandbox calls here."""
+    a = tool_call["args"]
+    text = last_check((state or {}).get("messages"))
+    status = text if checked_id(text) else ("NOT CHECKED: the tool will refuse; ask for check_change first."
+                                           if text is None else f"CHECKS DID NOT PASS (the tool will refuse):\n{text}")
+    return (f"Open a PR on {os.environ.get('GITOPS_REPO', 'sre-gitops')}: {a.get('title', '')}\n\n{status}")
+
+
+# --- GitHub side ---
+
+async def conflicts(gh: httpx.AsyncClient, base: str, paths: list[str]) -> str | None:
+    """Why opening this PR would be stale or a duplicate, or None."""
+    cmp = (await gh.get(f"/compare/{base}...main")).raise_for_status().json()
+    moved = sorted({f["filename"] for f in cmp.get("files", [])} & set(paths))
+    if moved:
+        return f"main changed {', '.join(moved)} after the sandbox checkout ({base[:7]}): stale"
+    for pr in (await gh.get("/pulls", params={"state": "open", "base": "main"})).raise_for_status().json():
+        if pr["head"]["ref"].startswith("sre-agent/"):
+            files = (await gh.get(f"/pulls/{pr['number']}/files")).raise_for_status().json()
+            if same := sorted({f["filename"] for f in files} & set(paths)):
+                return f"PR #{pr['number']} already open for {', '.join(same)}: {pr['html_url']}"
+    return None
+
+
+@tool
+async def check_change(app: App) -> str:
+    """Check the change you made in the sandbox working copy (/app/work/repo) BEFORE proposing it:
+    the changed files must stay inside this app's source (src/<app>/) or chart; the app's tests run
+    if its code changed; the chart is rendered and schema-checked if it changed; and an open PR for
+    the same files makes it a DUPLICATE. Returns READY (with the diff and results) or what failed.
+    Call it again after every edit; propose_change_pr only accepts the change last checked READY."""
+    try:
+        text, snap = await asyncio.to_thread(check_text, SANDBOX, app)
+    except ValueError as e:
+        return f"INVALID: {e}"
+    if checked_id(text):
+        if other := await pending_change_for(app, thread_id()):
+            return (f"DUPLICATE: incident {other} already has a {app} change waiting for human approval. "
+                    f"Do NOT call propose_change_pr; report that incident as your result.")
+        try:
+            async with httpx.AsyncClient(base_url=f"{GITHUB_API}/repos/{os.environ['GITOPS_REPO']}",
+                                         headers=github_headers(), timeout=30) as gh:
+                if why := await conflicts(gh, snap["base"], [p for _s, p in snap["files"]]):
+                    return f"DUPLICATE: {why}. Do NOT call propose_change_pr; report this as your result."
+        except Exception:  # noqa: BLE001 (propose_change_pr checks again after approval)
+            log.warning("duplicate check failed", exc_info=True)
+    return text
+
+
+@tool
+async def propose_change_pr(app: App, title: str, body: str, runtime: ToolRuntime) -> str:
+    """Open a pull request on the GitOps repo with the change in your sandbox working copy
+    (/app/work/repo): exactly the change check_change last reported READY. A human approves this
+    call before it runs. title: `fix(<app>): <what>`; body: the PR template from your skill.
+    Returns the PR URL."""
+    checked = checked_id(last_check((runtime.state or {}).get("messages")))
+    if not checked:
+        return "ERROR: no READY check_change result. Run check_change first. No PR was opened."
+    try:
+        snap = await asyncio.to_thread(snapshot, SANDBOX)
+        if snap["change_id"] != checked:
+            return "ERROR: the working copy changed after check_change. Run check_change again. No PR was opened."
+        if why := path_problem(app, snap["files"]):
+            return f"ERROR: {why}. No PR was opened."
+        contents = await asyncio.to_thread(read_files, SANDBOX, snap["files"])
+    except ValueError as e:
+        return f"ERROR: {e}. No PR was opened."
+    tid = thread_id()
+    repo, branch = os.environ["GITOPS_REPO"], f"sre-agent/{app}-code-{tid.replace('-', '')[:8]}"
+    if any(p.startswith(f"src/{app}/") for p in contents):
+        body += (f"\n\n## After merge\nThe running image does not change by itself: build it with "
+                 f"`scripts/build-image.sh {app}` and set the printed tag as `image.tag` in "
+                 f"`{CHARTS[app][0]}/values.yaml`.")
+    body = f"{body}\n\nGenerated by sre-agent (remediation-agent), thread {tid}."
+    owner = repo.split("/")[0]
+    async with httpx.AsyncClient(base_url=f"{GITHUB_API}/repos/{repo}", headers=github_headers(), timeout=30) as gh:
+        if why := await conflicts(gh, snap["base"], list(contents)):
+            return f"No PR opened: {why}. Report the existing fix or the stale change instead."
+        main_sha = (await gh.get("/git/ref/heads/main")).raise_for_status().json()["object"]["sha"]
+        r = await gh.post("/git/refs", json={"ref": f"refs/heads/{branch}", "sha": main_sha})
+        if r.status_code == 422:  # branch exists: a retry of this thread's proposal
+            prs = (await gh.get("/pulls", params={"head": f"{owner}:{branch}", "state": "all"})).raise_for_status().json()
+            if prs:
+                return f"PR already exists: {prs[0]['html_url']}"
+        else:
+            r.raise_for_status()
+        for path, content in contents.items():
+            cur = await gh.get(f"/contents/{path}", params={"ref": branch})
+            sha = cur.json()["sha"] if cur.status_code == 200 else None
+            if content is None:
+                if sha:
+                    (await gh.request("DELETE", f"/contents/{path}", json={
+                        "message": f"{title}: delete {path}", "branch": branch, "sha": sha})).raise_for_status()
+                continue
+            (await gh.put(f"/contents/{path}", json={
+                "message": f"{title}: {path}", "branch": branch,
+                "content": base64.b64encode(content.encode()).decode(), **({"sha": sha} if sha else {}),
+            })).raise_for_status()
+        pr = (await gh.post("/pulls", json={"title": title, "head": branch, "base": "main", "body": body})).raise_for_status().json()
+        who = await add_reviewers(gh, pr)
+    return f"PR opened: {pr['html_url']}{who}"
+
+
+async def pending_change_for(app: str, own: str) -> str | None:
+    """Another incident whose remediation for the same app waits for approval (one fault, many alerts)."""
+    try:
+        for t in await get_client(url=api_url()).threads.search(status="interrupted", limit=50):
+            if t["thread_id"] == own:
+                continue
+            for items in (t.get("interrupts") or {}).values():
+                for it in items:
+                    for req in (it.get("value") or {}).get("action_requests", []):
+                        if req.get("name") == "propose_change_pr" and req.get("args", {}).get("app") == app:
+                            return t["thread_id"]
+    except Exception:  # noqa: BLE001
+        log.warning("pending-change lookup failed", exc_info=True)
+    return None

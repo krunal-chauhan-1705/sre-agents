@@ -2,19 +2,24 @@
 
 Entry-grade SRE agent on a self-hosted LangGraph Agent Server (split API/queue). An
 Alertmanager webhook starts a run; the main agent diagnoses with read-only Grafana (Loki,
-Prometheus) and Kubernetes MCP servers plus the GitOps repo; the `fix-agent` subagent proposes
-a Helm values change as a PR on `sre-gitops`, which a human approves (HITL) and merges.
+Prometheus) servers plus the GitOps repo. A fix goes to one of two subagents, and a human
+approves (HITL) and merges the PR on `sre-gitops`:
+- `helm-repair-agent`: one Helm values change (helm template check, one-shot vcluster test);
+- `remediation-agent`: app code (`src/<app>/`), chart templates or several chart files, worked
+  out in an agent-sandbox pod (clone, reproduce with a test, fix, test, check_change).
 
 GitOps repo (charts, ArgoCD apps): https://github.com/krunal-chauhan-1705/sre-gitops
 
 ```
 langgraph.json                graph sre_agent, custom routes, webhook allow-list, checkpoint TTL
-src/sre_agent/agent.py        create_deep_agent: backend routes, permissions, fix-agent subagent + HITL
+src/sre_agent/agent.py        create_deep_agent: backend routes, permissions, both fix subagents + HITL
                               /gitops/ = sre-gitops main, mounted read-only by a git-sync sidecar (chart)
-src/sre_agent/tools.py        validate_fix (helm template check), propose_fix_pr (the only write), recent_changes
+src/sre_agent/tools.py        validate_fix (helm template check), propose_fix_pr, recent_changes, chart_values
+src/sre_agent/remediation.py  sandbox backend (one claim per thread), check_change, propose_change_pr
+src/sre_agent/vcluster_test.py test_in_vcluster (helm-repair-agent's Job in ns sbx)
 src/sre_agent/mcp.py          in-cluster Grafana + Kubernetes MCP servers
 src/sre_agent/webhook.py      POST /alertmanager, POST /agent-events
-src/sre_agent/context/        AGENTS.md, skills/ (main agent), fix-skills/ (fix-agent)
+src/sre_agent/context/        AGENTS.md, skills/ (main), fix-skills/ (helm-repair-agent), remediation-skills/
 tests/                        no network, fake model
 deploy/chat-ui/Dockerfile     Agent Chat UI for assistant sre_agent
 ```

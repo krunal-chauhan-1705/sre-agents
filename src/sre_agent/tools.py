@@ -112,13 +112,24 @@ def rendered_change(app: str, file_path: str, new_content: str, root=None, max_l
 
     Raises ValueError when the proposal renders with an error or changes nothing.
     """
+    return rendered_changes(app, {file_path: new_content}, root=root, max_lines=max_lines)
+
+
+def rendered_changes(app: str, files: dict[str, str | None], root=None, max_lines: int = 60) -> str:
+    """rendered_change for several chart files at once (None = file deleted)."""
     root = root or GITOPS_DIR
     chart_dir, namespace = CHARTS[app]
     with tempfile.TemporaryDirectory() as tmp:
         chart = Path(tmp) / app
         shutil.copytree(root / chart_dir, chart)
         before = _objects(_helm_template(chart, app, namespace))
-        (chart / Path(file_path).relative_to(chart_dir)).write_text(new_content)
+        for file_path, new_content in files.items():
+            target = chart / Path(file_path).relative_to(chart_dir)
+            if new_content is None:
+                target.unlink(missing_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(new_content)
         try:
             after = _objects(_helm_template(chart, app, namespace))
         except ValueError as e:
@@ -443,18 +454,23 @@ async def propose_fix_pr(app: App, file_path: str, new_content: str, title: str,
 @tool
 async def recent_changes(app: App, hours: int = 24) -> str:
     """List commits on the GitOps repo's main branch that touched this chart's directory
-    (charts/apps/<app>/ or charts/infra/<app>/) in the last `hours` hours (max 72), newest
-    first, with each commit's diff for that path."""
+    (charts/apps/<app>/ or charts/infra/<app>/) or the app's source (src/<app>/, if any) in
+    the last `hours` hours (max 72), newest first, with each commit's diff for those paths."""
     hours = max(1, min(hours, 72))
-    repo, path = os.environ["GITOPS_REPO"], CHART_DIRS[app]
+    repo = os.environ["GITOPS_REPO"]
+    paths = [CHART_DIRS[app]] + ([f"src/{app}"] if (GITOPS_DIR / "src" / app).is_dir() else [])
     since = (datetime.now(UTC) - timedelta(hours=hours)).isoformat(timespec="seconds")
     async with httpx.AsyncClient(base_url=f"{GITHUB_API}/repos/{repo}", headers=github_headers(), timeout=30) as gh:
-        commits = (await gh.get("/commits", params={"path": path, "since": since, "per_page": 5})).raise_for_status().json()
+        commits = {}
+        for path in paths:
+            for c in (await gh.get("/commits", params={"path": path, "since": since, "per_page": 5})).raise_for_status().json():
+                commits[c["sha"]] = c
+        newest = sorted(commits.values(), key=lambda c: c["commit"]["committer"]["date"], reverse=True)[:5]
         out = []
-        for c in commits:
+        for c in newest:
             detail = (await gh.get(f"/commits/{c['sha']}")).raise_for_status().json()
             patches = "\n".join(f"--- {f['filename']}\n{f.get('patch', '')[:1500]}"
-                                for f in detail["files"] if f["filename"].startswith(path + "/"))
+                                for f in detail["files"] if any(f["filename"].startswith(p + "/") for p in paths))
             msg = c["commit"]["message"].splitlines()[0]
             out.append(f"{c['sha'][:7]} {c['commit']['committer']['date']} {msg!r}\n{patches}")
-    return "\n\n".join(out) or f"No commits touched {path}/ in the last {hours}h."
+    return "\n\n".join(out) or f"No commits touched {', '.join(p + '/' for p in paths)} in the last {hours}h."
