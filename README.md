@@ -26,7 +26,9 @@ src/sre_agent/                 THE HARNESS (shared by every project)
 projects/sre-demo/             ONE PROJECT
   project.yaml                 gitops repo, fixable charts (+ source dirs), core settings, plugins + settings
   context/PROJECT.md           the project's memory section (cluster, own runtime, quirks)
-  context/skills/apps-catalog/ project skills (a file with the same path as a harness one overrides it)
+  context/apps.md              the apps catalog data (apps, source, chart, who calls whom); how to use it:
+                               the harness skill apps-catalog. Any context file with the same path as a
+                               harness one overrides it
 tests/                         no network, fake model
 deploy/chat-ui/Dockerfile      Agent Chat UI for assistant sre_agent
 ```
@@ -36,8 +38,8 @@ deploy/chat-ui/Dockerfile      Agent Chat UI for assistant sre_agent
 1. `cp -r projects/sre-demo projects/<name>` and edit `project.yaml`: `gitops_repo`, `charts`
    (only these can be fixed; never list the agent's own runtime), the core blocks (`alerts`,
    `observability`, `helm_repair`, `limits`), and `plugins` (delete a block to switch it off).
-2. Rewrite `context/PROJECT.md` (the cluster, the agent's own runtime, quirks) and the project
-   skills (e.g. `apps-catalog`: apps, source dirs, who calls whom).
+2. Rewrite `context/PROJECT.md` (the cluster, the agent's own runtime, quirks) and
+   `context/apps.md` (apps, source dirs, charts, who calls whom).
 3. Deploy the same image with `SRE_PROJECT=<name>`, or mount the project dir anywhere and set
    `SRE_PROJECT_DIR`. Secrets and endpoints stay in env (`MODEL`, `GITHUB_PAT`,
    `GRAFANA_MCP_URL`, `SLACK_*`, `AGENT_EVENTS_URL`, optional `AGENT_API_URL`).

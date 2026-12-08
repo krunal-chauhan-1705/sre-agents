@@ -533,6 +533,7 @@ def test_project_context_is_layered_on_the_harness():
     files = context_files()
     assert "/AGENTS.md" in files and "/PROJECT.md" in files and "/memory/gitops.md" in files
     assert "/skills/apps-catalog/SKILL.md" in files and "/skills/diagnose-workload/SKILL.md" in files
+    assert "voyager" in files["/apps.md"] and "voyager" not in files["/skills/apps-catalog/SKILL.md"]  # data vs how-to
 
 
 def test_plugins_switch_optional_features_on_and_off():

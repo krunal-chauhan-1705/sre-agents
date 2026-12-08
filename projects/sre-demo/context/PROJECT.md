@@ -6,4 +6,4 @@
 - Throwaway test environments, not incidents: namespace `sbx` (the vcluster) and
   `agent-sandboxes` (your sandboxes). Their alerts are muted.
 - Logs and events are shipped by fluent-bit to Loki.
-- The apps, their source code and who calls whom: `apps-catalog`.
+- The apps, their source code and who calls whom: `/agent/apps.md` (skill `apps-catalog`).
