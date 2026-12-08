@@ -268,29 +268,27 @@ async def start():
     return handler
 
 
-# --- plugin: API-server routes and the Socket Mode lifespan ---
+# --- plugin: a notifier (sre_agent.notify) and the Socket Mode lifespan ---
 
-async def agent_events(request):
-    """Run webhook (runs.create(webhook=...)): approval card or result in the incident's thread."""
-    from starlette.responses import JSONResponse  # noqa: PLC0415
-    body = await request.json()
-    log.info("run %s on thread %s finished: %s", body.get("run_id"), body.get("thread_id"), body.get("status"))
-    await notify_run(body["thread_id"], body.get("status"))
-    return JSONResponse({"ok": True})
+ICONS = {"critical": ":rotating_light:", "warning": ":warning:", "info": ":information_source:"}
 
 
-async def progress(request):
-    """In-cluster only: the worker's progress lines (sre_agent.progress) for an incident's thread;
-    only the API pod holds the Slack connection."""
-    from starlette.responses import JSONResponse  # noqa: PLC0415
-    body = await request.json()
-    posted = await post_progress(str(body.get("thread_id", "")), str(body.get("text", "")), body.get("mark"))
-    return JSONResponse({"posted": posted})
+class SlackNotifier:
+    """Incident threads in one channel: the alert, progress lines, the approval card, the result."""
+
+    async def alert(self, thread_id, text, thread_metadata, priority):
+        await post_alert(thread_id, text, thread_metadata.get("slack_ts"), ICONS.get(priority, ":warning:"))
+
+    async def progress(self, thread_id, text, mark):
+        return await post_progress(thread_id, text, mark)
+
+    async def run_finished(self, thread_id, status):
+        await notify_run(thread_id, status)
 
 
 def plugin(project, settings: dict):
+    """Settings: none (tokens, channel and approvers via env SLACK_*)."""
     import contextlib  # noqa: PLC0415
-    from starlette.routing import Route  # noqa: PLC0415
     from sre_agent.plugins import Plugin  # noqa: PLC0415
 
     @contextlib.asynccontextmanager
@@ -302,7 +300,4 @@ def plugin(project, settings: dict):
             if handler:
                 await handler.close_async()
 
-    return Plugin(name="slack", lifespan=lifespan, routes=[
-        Route("/agent-events", agent_events, methods=["POST"]),
-        Route("/progress", progress, methods=["POST"]),
-    ])
+    return Plugin(name="slack", notifier=SlackNotifier(), lifespan=lifespan)

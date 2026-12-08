@@ -1,10 +1,10 @@
-"""alertmanager: POST /alertmanager (Alertmanager webhook v4) -> one agent run per incident.
+"""POST /alertmanager (Alertmanager webhook v4) -> one agent run per incident. Core.
 
 One thread per incident (alert group + when it started firing); a busy or waiting incident is
 not fed again; a group whose fix PR is fresh is not re-diagnosed (cooldown). The alert rule's
-`severity` label is the incident's priority. Posts the alert to Slack when Slack is on.
+`severity` label is the incident's priority. The alert also goes to the notifiers (e.g. Slack).
 
-Settings: cooldown_minutes (default 10).
+project.yaml `alerts`: cooldown_minutes (default 10).
 """
 import logging
 import os
@@ -14,23 +14,22 @@ from datetime import datetime, timezone
 from langgraph_sdk import get_client
 from starlette.requests import Request
 from starlette.responses import JSONResponse
-from starlette.routing import Route
 
-from sre_agent.plugins import Plugin
-from sre_agent.plugins.slack import post_alert
+from sre_agent import notify
+from sre_agent.project import PROJECT
 
 log = logging.getLogger(__name__)
 ASSISTANT_ID = "sre_agent"
 MAX_ALERTS = 5
 SEVERITIES = ("critical", "warning", "info")  # alert rule `severity` label = the incident's priority
-ICONS = {"critical": ":rotating_light:", "warning": ":warning:", "info": ":information_source:"}
 
 
 def priority(payload: dict) -> str:
     """The group's highest severity; an unlabelled alert counts as warning."""
     found = {a.get("labels", {}).get("severity", "warning") for a in payload.get("alerts", [])} or {"warning"}
     return next((s for s in SEVERITIES if s in found), "warning")
-FIX_COOLDOWN_S = 10 * 60  # after a fix PR: time to merge, let ArgoCD sync and the alert resolve
+# after a fix PR: time to merge, let ArgoCD sync and the alert resolve
+FIX_COOLDOWN_S = int(PROJECT.section("alerts").get("cooldown_minutes", 10)) * 60
 
 
 def fix_pending(thread: dict | None, now: datetime) -> bool:
@@ -113,12 +112,5 @@ async def alertmanager(request: Request) -> JSONResponse:
         config={"recursion_limit": 80},  # AG-10 / BUD-02
     )
     alert_text = "\n".join(render_alert(payload).splitlines()[:-1])  # without the instruction line
-    await post_alert(tid, alert_text, ((thread or {}).get("metadata") or {}).get("slack_ts"),
-                           ICONS[priority(payload)])
+    await notify.alert(tid, alert_text, (thread or {}).get("metadata") or {}, priority(payload))
     return JSONResponse({"thread_id": tid, "run_id": run["run_id"]}, status_code=202)
-
-
-def plugin(project, settings: dict) -> Plugin:
-    global FIX_COOLDOWN_S
-    FIX_COOLDOWN_S = int(settings.get("cooldown_minutes", FIX_COOLDOWN_S // 60)) * 60
-    return Plugin(name="alertmanager", routes=[Route("/alertmanager", alertmanager, methods=["POST"])])

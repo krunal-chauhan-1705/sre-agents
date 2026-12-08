@@ -1,10 +1,12 @@
 """The core harness: one Deep Agents graph for any project.
 
-The main agent (sre_agent) diagnoses alerts and questions with what the enabled plugins give it
-(tools, a filesystem view, memory sections) and hands fixes to the plugins' subagents. Everything
-project-specific comes from the project (project.py: project.yaml + its context dir); every
-feature beyond the core is a plugin (plugins/). Served by the LangGraph Agent Server: AGENTS.md,
-skills and the project context are upserted into the Store at startup and read via StoreBackend.
+Core (every SRE agent): the main agent (sre_agent) diagnoses alerts and questions with the
+observability tools (observability.py) and the GitOps repo (gitops.py), and hands a values fix to
+helm-repair-agent (helm_repair.py). Optional features are plugins (plugins/: e.g. slack,
+vcluster_test, remediation): extra tools, subagents, extensions, notifiers. Everything
+project-specific comes from the project (project.py: project.yaml + its context dir). Served by
+the LangGraph Agent Server: AGENTS.md, skills and the project context are upserted into the Store
+at startup and read via StoreBackend.
 """
 import asyncio
 import logging
@@ -23,9 +25,9 @@ from langgraph.config import get_config
 from langgraph_sdk.runtime import ServerRuntime
 from pydantic import BaseModel, Field
 
-from sre_agent import plugins
+from sre_agent import gitops, helm_repair, observability, plugins
+from sre_agent.notify import post_progress
 from sre_agent.plugins import Kit
-from sre_agent.progress import post_progress
 from sre_agent.project import PROJECT
 
 log = logging.getLogger(__name__)
@@ -155,22 +157,25 @@ def context_files() -> dict[str, str]:
     return out
 
 
+CORE_MEMORY = ["/agent/AGENTS.md", "/agent/memory/observability.md", "/agent/memory/gitops.md"]
+
+
 def build_agent(model, fix_model, tools: list, fallbacks: list = (), enabled: list | None = None):
-    """Pure wiring, no I/O: unit-tested with a fake model. `tools` = plugin tools loaded at startup."""
+    """Pure wiring, no I/O: unit-tested with a fake model. `tools` = observability tools loaded at
+    startup; `enabled` = the project's plugins (default: load them)."""
     enabled = plugins.load(PROJECT) if enabled is None else enabled
     fallback = [Fallback(fallbacks[0])] if fallbacks else []  # ponytail: first fallback only
     kit = Kit(model=fix_model, fallback=fallback, deadline=ModelDeadline, context_ns=CONTEXT_NS)
-    subagents = [make(kit) for p in enabled for make in p.subagents]
+    extensions = [p.extends[helm_repair.NAME] for p in enabled if helm_repair.NAME in p.extends]
+    subagents = [helm_repair.subagent(kit, extensions), *(make(kit) for p in enabled for make in p.subagents)]
     routes = {"/agent/": StoreBackend(namespace=lambda _rt: CONTEXT_NS),
-              "/memories/": StoreBackend(namespace=lambda _rt: MEMORY_NS)}
-    for p in enabled:
-        routes |= p.backend_routes() if p.backend_routes else {}
-    readonly = ["/agent/**", *(path for p in enabled for path in p.readonly_paths)]
+              "/memories/": StoreBackend(namespace=lambda _rt: MEMORY_NS),
+              **gitops.backend_route()}
     return create_deep_agent(
         model=model,
-        tools=[*tools, *(t for p in enabled for t in p.tools)],
+        tools=[*tools, gitops.recent_changes, gitops.chart_values, *(t for p in enabled for t in p.tools)],
         system_prompt=SYSTEM_PROMPT,
-        memory=["/agent/AGENTS.md", *(f"/agent/{p.memory}" for p in enabled if p.memory), "/agent/PROJECT.md"],
+        memory=[*CORE_MEMORY, *(f"/agent/{p.memory}" for p in enabled if p.memory), "/agent/PROJECT.md"],
         skills=["/agent/skills/"],
         # Raw schema: langchain picks per call, native for Claude (profile above), tool-call for
         # models without native support (the OpenRouter fallback).
@@ -179,7 +184,7 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = (), enabled: li
         middleware=[ModelCallLimitMiddleware(run_limit=MAIN_CALL_LIMIT), *fallback, ModelDeadline(),
                     AnnounceDiagnosis(tuple(s["name"] for s in subagents)), PlainToolText()],
         backend=CompositeBackend(default=StateBackend(), routes=routes),
-        permissions=[FilesystemPermission(operations=["write"], paths=readonly, mode="deny")],
+        permissions=[FilesystemPermission(operations=["write"], paths=["/agent/**", "/gitops/**"], mode="deny")],
         subagents=subagents,
     )
 
@@ -197,10 +202,8 @@ async def make_graph(config: RunnableConfig, runtime: ServerRuntime):
         for item in await runtime.store.asearch(CONTEXT_NS, limit=1000):  # drop files removed from the image
             if item.key not in files:
                 await runtime.store.adelete(CONTEXT_NS, item.key)
-        enabled = plugins.load(PROJECT)
-        loaded = [t for p in enabled if p.load_tools for t in await p.load_tools()]
         model = os.environ["MODEL"]
         fallbacks = [chat_model(m) for m in os.environ.get("MODEL_FALLBACKS", "").split(",") if m]
         _graph = build_agent(chat_model(model), chat_model(os.environ.get("FIX_MODEL") or model),
-                             loaded, fallbacks, enabled)
+                             await observability.load_tools(), fallbacks)
     return _graph

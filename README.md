@@ -1,27 +1,30 @@
 # sre-agents
 
 A reusable SRE agent harness on a self-hosted LangGraph Agent Server (split API/queue). An alert
-starts a run; the main agent diagnoses it with what the enabled **plugins** give it, and hands a
-fix to a plugin's fix agent; a human approves (HITL) and merges the PR. Everything about one
-cluster/team lives in a **project** directory, so a new project's agent is a new project dir,
-not a code change.
+starts a run; the main agent diagnoses it and hands a fix to a fix agent; a human approves (HITL)
+and merges the PR. **Core** = what every SRE agent needs. **Plugins** = optional features a
+project switches on. **Project** = everything about one cluster/team, in its own directory, so a
+new project's agent is a new project dir, not a code change.
 
 ```
 src/sre_agent/                 THE HARNESS (shared by every project)
   agent.py                     core graph: main agent, memory/skills from the Store, cost caps, fallback model
-  webhook.py                   the API server's routes + lifespans, collected from the plugins
+  alerts.py                    POST /alertmanager -> one run per incident, priority, cooldown
+  observability.py             Prometheus + Loki via the Grafana MCP server
+  gitops.py                    /gitops/ (git-sync checkout), recent_changes, chart_values
+  helm_repair.py               helm-repair-agent: one values change -> validate -> PR (extensible)
+  notify.py                    where updates go (the notifier plugins), /progress from the worker
+  webhook.py                   the API server's routes: /alertmanager, /agent-events, /progress (+ plugins')
   project.py                   loads the project (SRE_PROJECT=<name> or SRE_PROJECT_DIR=<dir>)
-  plugins/__init__.py          the Plugin contract (tools, backend routes, subagents, memory, routes)
-  plugins/alertmanager/        POST /alertmanager -> one run per incident, priority, cooldown
-  plugins/slack/               incident threads, approval cards (HITL), /agent-events, /progress
-  plugins/grafana/             Prometheus + Loki via the Grafana MCP server
-  plugins/gitops/              /gitops/ (git-sync checkout), recent_changes, chart_values
-  plugins/helm_repair/         helm-repair-agent: one values change -> validate, vcluster test, PR
-  plugins/remediation/         remediation-agent: code / templates / several files, in an agent-sandbox pod
-  helm.py github.py progress.py  shared helpers (offline helm render/diff, GitHub API, progress lines)
-  context/                     AGENTS.md (core memory), memory/<plugin>.md, skills/, *-skills/ (subagents)
+  helm.py github.py            shared helpers (offline helm render/diff, GitHub API)
+  context/                     AGENTS.md + memory/*.md (core memory), skills/, *-skills/ (subagents)
+  plugins/                     OPTIONAL features
+    __init__.py                the Plugin contract (tools, subagents, extensions, notifier, routes)
+    slack/                     notifier: incident threads, approval cards, progress (else: Chat UI)
+    vcluster_test/             extends helm-repair-agent: install the change in a throwaway vcluster first
+    remediation/               remediation-agent: code / templates / several files, in an agent-sandbox pod
 projects/sre-demo/             ONE PROJECT
-  project.yaml                 gitops repo, fixable charts (+ their source dirs), plugins + settings, limits
+  project.yaml                 gitops repo, fixable charts (+ source dirs), core settings, plugins + settings
   context/PROJECT.md           the project's memory section (cluster, own runtime, quirks)
   context/skills/apps-catalog/ project skills (a file with the same path as a harness one overrides it)
 tests/                         no network, fake model
@@ -31,8 +34,8 @@ deploy/chat-ui/Dockerfile      Agent Chat UI for assistant sre_agent
 ## A new project
 
 1. `cp -r projects/sre-demo projects/<name>` and edit `project.yaml`: `gitops_repo`, `charts`
-   (only these can be fixed; never list the agent's own runtime), `plugins` (delete a block to
-   switch a feature off) and each plugin's settings.
+   (only these can be fixed; never list the agent's own runtime), the core blocks (`alerts`,
+   `observability`, `helm_repair`, `limits`), and `plugins` (delete a block to switch it off).
 2. Rewrite `context/PROJECT.md` (the cluster, the agent's own runtime, quirks) and the project
    skills (e.g. `apps-catalog`: apps, source dirs, who calls whom).
 3. Deploy the same image with `SRE_PROJECT=<name>`, or mount the project dir anywhere and set
@@ -42,8 +45,10 @@ deploy/chat-ui/Dockerfile      Agent Chat UI for assistant sre_agent
 ## A new plugin
 
 A module `sre_agent/plugins/<name>/` (or any importable module, listed by full path) with
-`plugin(project, settings) -> Plugin`. Code only: its skills and memory text go in the harness
-`context/` (memory: `context/memory/<name>.md`). Add it to a project's `plugins:` block.
+`plugin(project, settings) -> Plugin`: extra main-agent tools, subagents, `extends` for a core
+subagent (tools, a prompt step, an approval-card line, a PR guard), a `notifier` (e.g. Teams
+instead of Slack), routes, a lifespan. Code only: its skills and memory text go in the harness
+`context/`. Switch it on in a project's `plugins:` block.
 
 ## Test
 

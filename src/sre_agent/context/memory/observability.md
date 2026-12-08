@@ -1,4 +1,4 @@
-## Observability: Grafana (plugin `grafana`)
+## Observability: Grafana
 
 - **Grafana is your only view of the cluster** (Grafana MCP, read-only); you have no Kubernetes
   API tools. Prometheus has kube-state-metrics (pod phase, waiting/terminated reasons, restarts,

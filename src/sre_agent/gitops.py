@@ -1,11 +1,11 @@
-"""gitops: the GitOps repo as the agent's source of truth for what is deployed and what changed.
+"""The GitOps repo as the agent's source of truth for what is deployed and what changed. Core.
 
 - `/gitops/`: the repo's main branch, read-only, mounted by a git-sync sidecar (GitSyncBackend)
 - `recent_changes(app)`: commits (with diffs) that touched an app's chart or source code
 - `chart_values(app, path)`: a chart's default values, from the chart vendored in the repo
-- skill gitops-repo-map; memory section memory/gitops.md
+- skill gitops-repo-map
 
-Settings: none. The repo is project.yaml's gitops_repo; the fixable apps are its `charts`.
+The repo is project.yaml's gitops_repo; the fixable apps are its `charts`.
 """
 import asyncio
 import subprocess
@@ -18,7 +18,6 @@ from langchain.tools import tool
 from sre_agent import project
 from sre_agent.github import GITHUB_API, github_headers
 from sre_agent.helm import chart_values_text
-from sre_agent.plugins import Plugin
 from sre_agent.project import CHARTS, PROJECT, App
 
 
@@ -80,11 +79,5 @@ async def recent_changes(app: App, hours: int = 24) -> str:
     return "\n\n".join(out) or f"No commits touched {', '.join(p + '/' for p in paths)} in the last {hours}h."
 
 
-def plugin(project_, settings: dict) -> Plugin:
-    return Plugin(
-        name="gitops",
-        tools=[recent_changes, chart_values],
-        backend_routes=lambda: {"/gitops/": GitSyncBackend(root_dir=project.GITOPS_DIR, virtual_mode=True)},
-        readonly_paths=["/gitops/**"],
-        memory="memory/gitops.md",
-    )
+def backend_route() -> dict:
+    return {"/gitops/": GitSyncBackend(root_dir=project.GITOPS_DIR, virtual_mode=True)}

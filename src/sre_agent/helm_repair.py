@@ -1,13 +1,13 @@
-"""helm_repair: `helm-repair-agent`, the fast path for a root cause that is ONE value in a fixable
-chart's values file.
+"""`helm-repair-agent`: the fix path for a root cause that is ONE value in a fixable chart's values
+file. Core.
 
-validate_fix (path allow-list + `helm template` before/after, duplicates) -> test_in_vcluster
-(optional, `vcluster_test` settings: install into a throwaway vcluster) -> propose_fix_pr behind
-human approval (the card shows the values diff, the rendered Kubernetes diff and the test
-verdict). propose_fix_pr is the only write: fixed repo, the project's chart allow-list, YAML files
-only. The model chooses the content; this code chooses where it may go.
+validate_fix (path allow-list + `helm template` before/after, duplicates) -> [plugin steps, e.g.
+vcluster_test] -> propose_fix_pr behind human approval (the card shows the values diff, the
+rendered Kubernetes diff and what the plugins add). propose_fix_pr is the only write: fixed repo,
+the project's chart allow-list, YAML files only. The model chooses the content; this code chooses
+where it may go. Plugins extend it (tools, a prompt step, a card line, a PR guard): Extension.
 
-Settings: calls (model-call cap, default 15), vcluster_test (see vcluster_test.py; omit = no test).
+project.yaml `helm_repair`: calls (model-call cap, default 15).
 """
 import asyncio
 import base64
@@ -17,34 +17,30 @@ import re
 
 import httpx
 import yaml
-from langchain.tools import ToolRuntime, tool
+from langchain.agents.middleware import AgentMiddleware
+from langchain.tools import tool
+from langchain_core.messages import ToolMessage
 from langgraph.config import get_config
 from langgraph_sdk import get_client
 
 from sre_agent import project
 from sre_agent.github import GITHUB_API, add_reviewers, github_headers
 from sre_agent.helm import rendered_change
-from sre_agent.plugins import Kit, Plugin
-from sre_agent.progress import api_url
+from sre_agent.notify import api_url
+from sre_agent.plugins import Extension, Kit
 from sre_agent.project import CHARTS, PROJECT, App
 
 log = logging.getLogger(__name__)
 
+NAME = "helm-repair-agent"
 PROMPT = (
     "You turn a finished diagnosis into ONE minimal Helm values change. Follow your helm-fix-pr "
     "skill: read the current file under /gitops/, draft the change in /drafts/, check it with "
-    "validate_fix until it is VALID{test}, and only then propose it with propose_fix_pr. If "
+    "validate_fix until it is VALID{steps}, and only then propose it with propose_fix_pr. If "
     "validate_fix returns DUPLICATE, another incident already fixed or is fixing this file: do not "
     "propose; return the existing fix (PR link or incident) as your result. Change only the keys "
     "the fix needs. Return the PR URL, or the reason no PR was opened."
 )
-TEST_STEP = (
-    ", then install it in the throwaway vcluster with test_in_vcluster (same arguments). If the "
-    "test FAILED, fix the draft and validate + test again (at most 2 more times), or report that "
-    "no working fix was found"
-)
-
-
 def validate_fix(app: str, file_path: str, new_content: str, root=None) -> str | None:
     """Return an error message, or None when the proposal is allowed (FX-01, FX-02)."""
     root = root or project.GITOPS_DIR
@@ -83,16 +79,17 @@ def check_fix(app: str, file_path: str, new_content: str, root=None) -> str:
     return rendered_change(app, file_path, new_content, root=root)
 
 
-def describe_fix(tool_call, state, runtime) -> str:
-    """HITL description: what the human approves is the diff, not the model's summary."""
+def describe_fix(tool_call, state, runtime, extensions: list[Extension] = ()) -> str:
+    """HITL description: what the human approves is the diff, not the model's summary (plus the
+    plugins' card lines, e.g. the vcluster test verdict)."""
     a = tool_call["args"]
     try:
         rendered = check_fix(a.get("app", ""), a.get("file_path", ""), a.get("new_content", ""))
     except ValueError as e:
         rendered = f"VALIDATION FAILED (the tool will refuse this): {e}"
-    from sre_agent.plugins.helm_repair.vcluster_test import card_line, tested  # noqa: PLC0415 (circular at import time)
-    verdict = tested((state or {}).get("messages"), a.get("file_path", ""), a.get("new_content", ""))
-    return (f"{card_line(verdict)}\n\n"
+    messages = (state or {}).get("messages")
+    lines = "".join(f"{e.card_line(messages, a)}\n\n" for e in extensions if e.card_line)
+    return (f"{lines}"
             f"Open a PR on {PROJECT.gitops_repo}: {a.get('title', '')}\n\n"
             f"Values change:\n```diff\n{fix_diff(a.get('file_path', ''), a.get('new_content', ''))}\n```\n\n"
             f"Rendered Kubernetes change (helm template):\n```diff\n{rendered}\n```")
@@ -174,8 +171,7 @@ async def already_handled(gh: httpx.AsyncClient, file_path: str, new_content: st
 
 
 @tool
-async def propose_fix_pr(app: App, file_path: str, new_content: str, title: str, body: str,
-                         runtime: ToolRuntime) -> str:
+async def propose_fix_pr(app: App, file_path: str, new_content: str, title: str, body: str) -> str:
     """Open a pull request on the GitOps repo that replaces ONE YAML file of one chart.
 
     app is the chart (one of the fixable charts). file_path is relative to the repo root and
@@ -187,10 +183,6 @@ async def propose_fix_pr(app: App, file_path: str, new_content: str, title: str,
         await asyncio.to_thread(check_fix, app, file_path, new_content)
     except ValueError as e:
         return f"ERROR: {e}. No PR was opened."
-    from sre_agent.plugins.helm_repair.vcluster_test import tested  # noqa: PLC0415
-    verdict = tested((runtime.state or {}).get("messages"), file_path, new_content)
-    if verdict and verdict[0] == "FAILED":   # a change that broke the vcluster never becomes a PR
-        return "No PR opened: this exact change FAILED its vcluster test. Report the test errors instead."
     thread_id = str(get_config()["configurable"]["thread_id"])
     repo, branch = PROJECT.gitops_repo, f"sre-agent/{app}-{thread_id.replace('-', '')[:8]}"
     body = f"{body}\n\nGenerated by sre-agent, thread {thread_id}."
@@ -222,32 +214,42 @@ async def propose_fix_pr(app: App, file_path: str, new_content: str, title: str,
     return f"PR opened: {pr['html_url']}{who}"
 
 
-def plugin(project_, settings: dict) -> Plugin:
-    tools = [validate_fix_tool, propose_fix_pr]
-    if settings.get("vcluster_test"):
-        from sre_agent.plugins.helm_repair.vcluster_test import test_in_vcluster  # noqa: PLC0415
-        tools.insert(1, test_in_vcluster)
-    charts = ", ".join(f"{c.name} ({c.dir})" for c in project_.charts.values())
+class PrGuards(AgentMiddleware):
+    """The plugins' PR guards (e.g. vcluster_test: a change that FAILED its test never becomes a
+    PR), checked when propose_fix_pr runs, i.e. after the human approved."""
 
-    def subagent(kit: Kit) -> dict:
-        from sre_agent.plugins.gitops import chart_values  # noqa: PLC0415 (needs the gitops plugin's /gitops/)
-        from deepagents import FilesystemPermission  # noqa: PLC0415
-        return {
-            "name": "helm-repair-agent",
-            "description": ("Use when the root cause is ONE value in a fixable chart's values file. Proposes "
-                            f"that change as a PR on the GitOps repo. Fixable charts: {charts}. Give it the "
-                            "chart, file path, full key path, old -> new value and where the new value "
-                            "comes from, and the evidence. A human approves the PR."),
-            "system_prompt": PROMPT.format(test=TEST_STEP if settings.get("vcluster_test") else ""),
-            "model": kit.model,
-            "middleware": kit.middleware(settings.get("calls", 15)),
-            "tools": [chart_values, *tools],
-            "skills": ["/agent/helm-repair-skills/"],
-            # A subagent's permissions REPLACE the parent's: read-only except its scratch drafts.
-            "permissions": [FilesystemPermission(operations=["write"], paths=["/drafts/**"], mode="allow"),
-                            FilesystemPermission(operations=["write"], paths=["/**"], mode="deny")],
-            "interrupt_on": {"propose_fix_pr": {"allowed_decisions": ["approve", "edit", "reject"],
-                                                "description": describe_fix}},
-        }
+    def __init__(self, extensions: list[Extension]):
+        super().__init__()
+        self.guards = [e.pr_guard for e in extensions if e.pr_guard]
 
-    return Plugin(name="helm_repair", subagents=[subagent])
+    async def awrap_tool_call(self, request, handler):
+        tc = request.tool_call
+        if tc.get("name") == "propose_fix_pr":
+            messages = (request.state or {}).get("messages") if isinstance(request.state, dict) else getattr(request.state, "messages", None)
+            for guard in self.guards:
+                if why := guard(messages, tc.get("args") or {}):
+                    return ToolMessage(content=f"No PR opened: {why}", tool_call_id=tc["id"], name=tc["name"])
+        return await handler(request)
+
+
+def subagent(kit: Kit, extensions: list[Extension]) -> dict:
+    from deepagents import FilesystemPermission  # noqa: PLC0415
+    from sre_agent.gitops import chart_values  # noqa: PLC0415
+    charts = ", ".join(f"{c.name} ({c.dir})" for c in CHARTS.values())
+    return {
+        "name": NAME,
+        "description": ("Use when the root cause is ONE value in a fixable chart's values file. Proposes "
+                        f"that change as a PR on the GitOps repo. Fixable charts: {charts}. Give it the "
+                        "chart, file path, full key path, old -> new value and where the new value "
+                        "comes from, and the evidence. A human approves the PR."),
+        "system_prompt": PROMPT.format(steps="".join(e.prompt for e in extensions)),
+        "model": kit.model,
+        "middleware": [*kit.middleware(int(PROJECT.section("helm_repair").get("calls", 15))), PrGuards(extensions)],
+        "tools": [chart_values, validate_fix_tool, *(t for e in extensions for t in e.tools), propose_fix_pr],
+        "skills": ["/agent/helm-repair-skills/"],
+        # A subagent's permissions REPLACE the parent's: read-only except its scratch drafts.
+        "permissions": [FilesystemPermission(operations=["write"], paths=["/drafts/**"], mode="allow"),
+                        FilesystemPermission(operations=["write"], paths=["/**"], mode="deny")],
+        "interrupt_on": {"propose_fix_pr": {"allowed_decisions": ["approve", "edit", "reject"],
+                                            "description": lambda tc, state, rt: describe_fix(tc, state, rt, extensions)}},
+    }

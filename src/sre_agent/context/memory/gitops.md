@@ -1,4 +1,4 @@
-## Deployment: GitOps (plugin `gitops`)
+## Deployment: GitOps
 
 - Everything is deployed by ArgoCD from the GitOps repo. Its `main` branch is mounted read-only
   at `/gitops/` and kept in sync every 30s. If `/gitops/` is empty, say the checkout is

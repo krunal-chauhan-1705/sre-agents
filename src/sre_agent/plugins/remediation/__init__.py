@@ -28,7 +28,7 @@ from langgraph_sdk import get_client
 from sre_agent.github import GITHUB_API, add_reviewers, github_headers
 from sre_agent.helm import rendered_changes
 from sre_agent.plugins import HideTools, Kit, Plugin
-from sre_agent.progress import api_url
+from sre_agent.notify import api_url
 from sre_agent.project import CHARTS, PROJECT, App
 
 log = logging.getLogger(__name__)

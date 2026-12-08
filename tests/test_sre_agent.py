@@ -11,12 +11,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.store.memory import InMemoryStore
 
 from sre_agent import github, helm, project
-from sre_agent.plugins import helm_repair as tools
+from sre_agent import helm_repair as tools
 from deepagents.backends.utils import create_file_data
 
 from sre_agent.agent import CONTEXT_NS, DiagnosisResult, build_agent, context_files
-from sre_agent.plugins.helm_repair import check_fix, fix_diff, validate_fix
-from sre_agent.plugins.alertmanager import render_alert, thread_id_for
+from sre_agent.helm_repair import check_fix, fix_diff, validate_fix
+from sre_agent.alerts import render_alert, thread_id_for
 
 VALUES = "image:\n  tag: latest\nfaultInjection:\n  failEvery: 3\n"
 PAYLOAD = {
@@ -169,7 +169,7 @@ def test_fix_pr_pauses_for_human_with_diff(monkeypatch, repo):
 
 def test_gitops_mount_follows_git_sync_symlink_swaps(tmp_path, monkeypatch):
     """git-sync layout: /git/.worktrees/<sha>/ + /git/main -> current. Reads must see new commits."""
-    from sre_agent.plugins.gitops import GitSyncBackend
+    from sre_agent.gitops import GitSyncBackend
     for sha, every in (("aaa", 3), ("bbb", 0)):
         d = tmp_path / ".worktrees" / sha / "charts/apps/pulsar"
         d.mkdir(parents=True)
@@ -324,7 +324,7 @@ def test_claude_model_uses_effort_native_output_and_fallback(monkeypatch):
 def test_fix_pending_suppresses_rediagnosis_for_a_while():
     from datetime import datetime, timedelta, timezone
 
-    from sre_agent.plugins.alertmanager import fix_pending
+    from sre_agent.alerts import fix_pending
     now = datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc)
     t = {"updated_at": "2026-11-25T11:55:00Z", "values": {"structured_response": {"pr_url": "https://x/pull/1"}}}
     assert fix_pending(t, now)
@@ -402,7 +402,7 @@ def test_reviewer_is_assigned_and_requested_unless_author(monkeypatch):
 
 
 def test_priority_drives_the_instructions():
-    from sre_agent.plugins.alertmanager import priority
+    from sre_agent.alerts import priority
     info = {**PAYLOAD, "alerts": [{**a, "labels": {**a["labels"], "severity": "info"}} for a in PAYLOAD["alerts"]]}
     mixed = {**PAYLOAD, "alerts": [*info["alerts"], {**PAYLOAD["alerts"][0], "labels": {"severity": "critical"}}]}
     assert priority(info) == "info" and priority(mixed) == "critical" and priority({"alerts": []}) == "warning"
@@ -535,18 +535,21 @@ def test_project_context_is_layered_on_the_harness():
     assert "/skills/apps-catalog/SKILL.md" in files and "/skills/diagnose-workload/SKILL.md" in files
 
 
-def test_plugins_switch_features_on_and_off(monkeypatch):
-    """Dropping a plugin from project.yaml removes its subagent; the rest still wires up."""
-    from sre_agent import plugins
+def test_plugins_switch_optional_features_on_and_off():
+    """Core (helm-repair-agent, gitops tools) is always there; plugins add on top."""
+    from sre_agent import helm_repair, plugins
     from sre_agent.project import PROJECT
-    only = [p for p in plugins.load(PROJECT) if p.name != "remediation"]
     model = FakeToolModel(messages=iter([]))
-    graph = build_agent(model, model, tools=[], enabled=only)
-    task = graph.nodes["tools"].bound.tools_by_name["task"]
-    assert "helm-repair-agent" in task.description and "remediation-agent" not in task.description
-    graph = build_agent(model, model, tools=[], enabled=[p for p in only if p.name not in ("helm_repair", "gitops")])
+    all_ = plugins.load(PROJECT)
+    graph = build_agent(model, model, tools=[], enabled=all_)
+    task = graph.nodes["tools"].bound.tools_by_name["task"].description
+    assert "helm-repair-agent" in task and "remediation-agent" in task
+    graph = build_agent(model, model, tools=[], enabled=[])
     names = set(graph.nodes["tools"].bound.tools_by_name)
-    assert "recent_changes" not in names and "helm-repair-agent" not in names
+    task = graph.nodes["tools"].bound.tools_by_name["task"].description
+    assert {"recent_changes", "chart_values"} <= names and "helm-repair-agent" in task
+    assert "remediation-agent" not in task
+
 
 
 def test_project_loads_from_any_directory(tmp_path):
@@ -561,7 +564,7 @@ def test_project_loads_from_any_directory(tmp_path):
 
 
 def test_vcluster_fixtures_only_for_names_that_exist():
-    from sre_agent.plugins.helm_repair import vcluster_test as vt
+    from sre_agent.plugins import vcluster_test as vt
     deploy = {"kind": "Deployment", "metadata": {"name": "grafana"}, "spec": {"template": {"spec": {
         "containers": [{"env": [{"valueFrom": {"secretKeyRef": {"name": "grafana-admin", "key": "admin-user"}}},
                                 {"valueFrom": {"secretKeyRef": {"name": "grafana-admin", "key": "admin-password"}}}],
@@ -580,7 +583,7 @@ def test_vcluster_fixtures_only_for_names_that_exist():
 
 
 def test_vcluster_job_is_fixed_and_credential_free():
-    from sre_agent.plugins.helm_repair import vcluster_test as vt
+    from sre_agent.plugins import vcluster_test as vt
     cm, job = vt.job_manifests("test-pulsar-1", "pulsar", "charts/apps/pulsar", "default", b"tgz", "")
     pod = job["spec"]["template"]["spec"]
     assert job["metadata"]["namespace"] == cm["metadata"]["namespace"] == "sbx"
@@ -593,7 +596,7 @@ def test_vcluster_job_is_fixed_and_credential_free():
 
 
 def test_vcluster_result_parsing_and_messages():
-    from sre_agent.plugins.helm_repair import vcluster_test as vt
+    from sre_agent.plugins import vcluster_test as vt
     logs = "=== HELM\nRelease \"pulsar\" installed\n=== WORKLOADS\npulsar 1/1\nSRE_TEST_RESULT status=PASSED seconds=34"
     assert vt.parse_result(logs) == ("PASSED", 34)
     assert vt.parse_result("garbage") == ("UNAVAILABLE", None)
@@ -606,7 +609,7 @@ def test_vcluster_result_parsing_and_messages():
 def test_chart_tarball_swaps_in_the_proposal(repo):
     import io
     import tarfile as tf
-    from sre_agent.plugins.helm_repair import vcluster_test as vt
+    from sre_agent.plugins import vcluster_test as vt
     new = VALUES.replace("failEvery: 3", "failEvery: 0")
     data = vt.chart_tarball("pulsar", "charts/apps/pulsar/values.yaml", new, root=repo)
     with tf.open(fileobj=io.BytesIO(data)) as t:
@@ -616,7 +619,7 @@ def test_chart_tarball_swaps_in_the_proposal(repo):
 
 def test_verdict_from_history_gates_and_labels_the_card(monkeypatch, repo):
     from langchain_core.messages import AIMessage, ToolMessage
-    from sre_agent.plugins.helm_repair import vcluster_test as vt
+    from sre_agent.plugins import vcluster_test as vt
     monkeypatch.setattr(project, "GITOPS_DIR", repo)
     f, new = "charts/apps/pulsar/values.yaml", VALUES.replace("failEvery: 3", "failEvery: 0")
     args = {"app": "pulsar", "file_path": f, "new_content": new}
@@ -626,13 +629,16 @@ def test_verdict_from_history_gates_and_labels_the_card(monkeypatch, repo):
     assert vt.tested(history("PASSED in 34s\n..."), f, new) == ("PASSED", 34)
     assert vt.tested(history("PASSED in 34s"), f, new + "\n# other") is None          # a different change is untested
     assert "PASSED in 34s" in vt.card_line(("PASSED", 34)) and "NOT TESTED" in vt.card_line(None)
-    card = tools.describe_fix({"args": {**args, "title": "t"}}, {"messages": history("FAILED in 9s\nboom")}, None)
+    ext = vt.plugin(project.PROJECT, {}).extends["helm-repair-agent"]
+    card = tools.describe_fix({"args": {**args, "title": "t"}}, {"messages": history("FAILED in 9s\nboom")}, None, [ext])
     assert card.startswith(":x: Tested in vcluster sbx: FAILED")
+    assert tools.describe_fix({"args": {**args, "title": "t"}}, {"messages": []}, None).startswith("Open a PR")  # plugin off
 
-    class RT:
-        state = {"messages": history("FAILED in 9s\nboom")}
-    out = asyncio.run(tools.propose_fix_pr.coroutine(app="pulsar", file_path=f, new_content=new, title="t", body="b", runtime=RT()))
-    assert out.startswith("No PR opened: this exact change FAILED its vcluster test")
+    from types import SimpleNamespace
+    call = SimpleNamespace(tool_call={"name": "propose_fix_pr", "id": "p1", "args": {**args, "title": "t", "body": "b"}},
+                           state={"messages": history("FAILED in 9s\nboom")})
+    out = asyncio.run(tools.PrGuards([ext]).awrap_tool_call(call, None))   # refused before the tool runs
+    assert out.content.startswith("No PR opened: this exact change FAILED its vcluster test")
 
 
 # --- remediation-agent (sandbox) ---

@@ -1,22 +1,24 @@
-"""Plugins: every feature of the agent beyond the core harness (agent.py, webhook.py) is one.
+"""Plugins: OPTIONAL features, switched on per project. Not every SRE agent needs Slack, a
+throwaway vcluster test or a code sandbox; those live here. What every SRE agent needs (alert
+intake, observability, GitOps, the helm-repair-agent fix path, the main agent) is the core harness.
 
 A plugin is a module with `plugin(project, settings) -> Plugin`. project.yaml's `plugins:` block
-says which ones run, in order, and gives each its settings; remove a block to switch a feature
-off. Names are modules in this package (`gitops` -> sre_agent.plugins.gitops) or full module
-paths for plugins that live elsewhere (`mycompany.sre.jira`).
+says which ones run and gives each its settings; remove a block to switch it off. Names are
+modules in this package (`slack` -> sre_agent.plugins.slack) or full module paths for plugins that
+live elsewhere (`mycompany.sre.jira`).
 
 What a plugin can add:
-- tools for the main agent, now or loaded at startup (`load_tools`, e.g. an MCP server)
-- backend routes for the main agent's filesystem (e.g. a read-only `/gitops/` checkout)
-- subagents (e.g. a fix agent), built from the harness Kit so they share its model and cost caps
+- tools for the main agent
+- subagents (e.g. another fix agent), built from the harness Kit (shared model and cost caps)
+- extensions of a core subagent (`extends`: tools, a prompt step, a card line, a PR guard)
+- a notifier: where incident updates go (alert, progress, run finished) - see notify.py
+- HTTP routes and a lifespan on the API server
 - a memory section for the main agent (`memory`: a file in the harness context dir)
-- HTTP routes and a lifespan on the API server (e.g. Alertmanager webhook, Slack)
 
-Skills and memory text stay in the harness context dir (sre_agent/context/), not in the plugins:
-plugins are code. The project's own context (PROJECT.md, project skills) is in its project dir.
+Code only: skills and memory text stay in the harness context dir (sre_agent/context/).
 """
 import importlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from langchain.agents.middleware import AgentMiddleware, ModelCallLimitMiddleware
@@ -36,14 +38,22 @@ class Kit:
 
 
 @dataclass
+class Extension:
+    """A plugin's additions to a core subagent (e.g. helm-repair-agent)."""
+    tools: list = field(default_factory=list)
+    prompt: str = ""                                     # appended to its workflow sentence
+    card_line: Callable[[list, dict], str] | None = None # (messages, tool args) -> a line on the approval card
+    pr_guard: Callable[[list, dict], str | None] | None = None  # (messages, tool args) -> why no PR, or None
+
+
+@dataclass
 class Plugin:
     name: str
     tools: list = field(default_factory=list)
-    load_tools: Callable[[], Awaitable[list]] | None = None
-    backend_routes: Callable[[], dict] | None = None    # main agent: path prefix -> backend
-    readonly_paths: list[str] = field(default_factory=list)
     subagents: list[Callable[[Kit], dict]] = field(default_factory=list)
-    memory: str | None = None                            # e.g. "memory/gitops.md" under sre_agent/context/
+    extends: dict[str, Extension] = field(default_factory=dict)   # core subagent name -> additions
+    notifier: object | None = None
+    memory: str | None = None                            # e.g. "memory/<plugin>.md" under sre_agent/context/
     routes: list = field(default_factory=list)
     lifespan: Callable | None = None                     # async context manager factory (app) -> ...
 

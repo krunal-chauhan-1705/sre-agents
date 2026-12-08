@@ -1,6 +1,6 @@
 """The project this agent serves: everything project-specific, read from one directory.
 
-    projects/<name>/project.yaml   charts a fix may touch, enabled plugins and their settings, limits
+    projects/<name>/project.yaml   charts a fix may touch, core feature settings, optional plugins, limits
     projects/<name>/context/       PROJECT.md (memory) and project skills, seeded under /agent/
 
 SRE_PROJECT_DIR points at any such directory (e.g. a mounted ConfigMap); otherwise
@@ -36,6 +36,11 @@ class Project:
     charts: dict[str, Chart]
     plugins: dict[str, dict]
     limits: dict = field(default_factory=dict)
+    raw: dict = field(default_factory=dict)
+
+    def section(self, key: str) -> dict:
+        """A core feature's settings block in project.yaml (e.g. `alerts`, `helm_repair`)."""
+        return self.raw.get(key) or {}
 
     @property
     def context_dir(self) -> Path:
@@ -63,7 +68,7 @@ def load(directory: Path | None = None) -> Project:
         raise ValueError(f"{d}/context/PROJECT.md is missing (the project's memory for the agent)")
     return Project(name=raw["name"], dir=d, gitops_repo=os.environ.get("GITOPS_REPO") or raw["gitops_repo"],
                    charts=charts, plugins={k: v or {} for k, v in (raw.get("plugins") or {}).items()},
-                   limits=raw.get("limits") or {})
+                   limits=raw.get("limits") or {}, raw=raw)
 
 
 PROJECT = load()

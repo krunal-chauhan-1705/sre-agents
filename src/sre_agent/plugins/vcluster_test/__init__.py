@@ -1,4 +1,5 @@
-"""test_in_vcluster: install a proposed chart change into a throwaway vcluster before a PR.
+"""vcluster_test (plugin): helm-repair-agent installs a proposed values change into a throwaway
+vcluster before the PR (tool test_in_vcluster); the card shows the verdict; FAILED = no PR.
 
 The agent's worker (its ServiceAccount needs a Role for Jobs/ConfigMaps/pod logs in `namespace`)
 creates a ConfigMap + Job in `namespace` on the REAL cluster. The Job mounts the vcluster's
@@ -25,13 +26,13 @@ from langgraph.config import get_config
 
 from sre_agent import project
 from sre_agent.helm import _helm_template, _objects
-from sre_agent.progress import post_progress
+from sre_agent.notify import post_progress
 from sre_agent.project import CHARTS, PROJECT, App
 
 log = logging.getLogger(__name__)
 
-# project.yaml: plugins.helm_repair.vcluster_test
-SETTINGS = (PROJECT.plugins.get("helm_repair") or {}).get("vcluster_test") or {}
+# project.yaml: plugins.vcluster_test
+SETTINGS = PROJECT.plugins.get("vcluster_test") or {}
 NAMESPACE = SETTINGS.get("namespace", "sbx")                         # where the Job runs (real cluster)
 KUBECONFIG_SECRET = SETTINGS.get("kubeconfig_secret", "vc-sbx")      # written by vCluster (exportKubeConfig)
 IMAGE = SETTINGS.get("image", "alpine/k8s:1.30.14")                  # kubectl + helm
@@ -309,7 +310,7 @@ async def test_in_vcluster(app: App, file_path: str, new_content: str) -> str:
     the draft and validate + test again, or report that no working fix was found. UNAVAILABLE:
     the test could not run; you may still propose (the card says NOT TESTED). Takes up to ~5 min."""
     try:
-        from sre_agent.plugins.helm_repair import check_fix  # noqa: PLC0415 (circular at import)
+        from sre_agent.helm_repair import check_fix  # noqa: PLC0415
         await asyncio.to_thread(check_fix, app, file_path, new_content)
     except ValueError as e:
         return f"INVALID: {e}. Fix the draft and run validate_fix first."
@@ -322,3 +323,22 @@ async def test_in_vcluster(app: App, file_path: str, new_content: str) -> str:
         result = {"status": "UNAVAILABLE", "seconds": None, "details": str(e)[:300]}
     await post_progress(thread_id, slack_text("result", app, file_path, result["status"], result["seconds"], result["details"]))
     return f"{result['status']}" + (f" in {result['seconds']}s" if result["seconds"] is not None else "") + f"\n{result['details']}"
+
+
+def plugin(project, settings: dict):
+    from sre_agent.plugins import Extension, Plugin  # noqa: PLC0415
+
+    def guard(messages, a):
+        verdict = tested(messages, a.get("file_path", ""), a.get("new_content", ""))
+        if verdict and verdict[0] == "FAILED":
+            return "this exact change FAILED its vcluster test. Report the test errors instead."
+        return None
+
+    return Plugin(name="vcluster_test", extends={"helm-repair-agent": Extension(
+        tools=[test_in_vcluster],
+        prompt=(", then install it in the throwaway vcluster with test_in_vcluster (same arguments). "
+                "If the test FAILED, fix the draft and validate + test again (at most 2 more times), "
+                "or report that no working fix was found"),
+        card_line=lambda messages, a: card_line(tested(messages, a.get("file_path", ""), a.get("new_content", ""))),
+        pr_guard=guard,
+    )})
