@@ -37,6 +37,10 @@ PUSH = SETTINGS.get("push_registry", "registry.registry.svc.cluster.local:5000")
 PULL = SETTINGS.get("pull_registry", "localhost:5000")
 BUILD_DEADLINE = 600
 MAX_CONTEXT = 900_000            # bytes; a ConfigMap holds at most ~1 MiB
+# Kaniko pushes an OCI image manifest; the registry answers 404 unless the Accept header names it
+MANIFEST_TYPES = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.oci.image.index.v1+json",
+                  "application/vnd.docker.distribution.manifest.v2+json",
+                  "application/vnd.docker.distribution.manifest.list.v2+json")
 BUILT = re.compile(r"^BUILT (\S+):(src-[0-9a-f]{12})", re.M)
 
 
@@ -87,8 +91,7 @@ async def exists(app: str, tag: str) -> bool:
     try:
         async with httpx.AsyncClient(timeout=10) as c:
             r = await c.head(f"http://{PUSH}/v2/{app}/manifests/{tag}",
-                             headers={"Accept": "application/vnd.oci.image.index.v1+json, "
-                                                "application/vnd.docker.distribution.manifest.v2+json"})
+                             headers={"Accept": ", ".join(MANIFEST_TYPES)})
             return r.status_code == 200
     except httpx.HTTPError:
         return False
