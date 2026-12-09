@@ -827,3 +827,39 @@ def test_remediation_progress_lines_are_short_and_skip_the_diff():
         ":white_check_mark: *vcluster install from the sandbox:* PASSED")
     assert "FAILED" in install_summary("cd repo && helm install x y", "Error: timed out\n[Command failed with exit code 1]")
     assert install_summary("helm template pulsar repo/charts/apps/pulsar", out) is None   # not an install
+
+
+def test_one_incident_fixes_an_app_the_oldest_wins():
+    from sre_agent.plugins.remediation import first_holder
+    me = {"thread_id": "b", "created_at": "2026-12-09T06:26", "status": "busy"}
+    older = {"thread_id": "a", "created_at": "2026-12-09T06:24", "status": "interrupted"}   # card waiting
+    newer = {"thread_id": "c", "created_at": "2026-12-09T06:28", "status": "busy"}
+    done = {"thread_id": "z", "created_at": "2026-12-09T05:00", "status": "idle"}          # finished: no hold
+    assert first_holder(me, [me, older, newer, done]) == older
+    assert first_holder(older, [me, older, newer]) is None
+    assert first_holder(me, [me, done]) is None
+
+
+def test_sandbox_is_locked_until_start_fix(monkeypatch):
+    from types import SimpleNamespace
+    from sre_agent.plugins import remediation as rm
+    box = rm.ThreadSandbox()
+    monkeypatch.setattr(rm, "thread_id", lambda: "t1")
+    monkeypatch.setattr(box, "_client", lambda: SimpleNamespace(list_all_sandboxes=lambda **_: []))
+    monkeypatch.setattr(box, "box", lambda tid=None: SimpleNamespace(execute=lambda c, timeout=None: SimpleNamespace(output="ran", exit_code=0)))
+    out = box.execute("git clone x")
+    assert out.exit_code == 1 and "start_fix" in out.output                     # nothing claimed yet
+    assert box.download_files(["/app/work/a"])[0].error.startswith("no sandbox yet")
+    box.cleared.add("t1")
+    assert box.execute("git clone x").output == "ran"
+    other = rm.ThreadSandbox()                                                  # a resumed run, another process
+    monkeypatch.setattr(other, "_client", lambda: SimpleNamespace(list_all_sandboxes=lambda **_: ["claim-1"]))
+    monkeypatch.setattr(other, "box", box.box)
+    assert other.execute("ls").output == "ran"                                  # its claim exists: re-attach
+
+
+def test_branch_names_say_what_changed():
+    from sre_agent.plugins.remediation import change_kind
+    assert change_kind("voyager", ["src/voyager/app.py"]) == "code"
+    assert change_kind("pulsar", ["charts/apps/pulsar/templates/deployment.yaml"]) == "chart"
+    assert change_kind("voyager", ["src/voyager/app.py", "charts/apps/voyager/values.yaml"]) == "change"

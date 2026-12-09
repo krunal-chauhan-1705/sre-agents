@@ -50,10 +50,22 @@ def thread_id() -> str:
 class ThreadSandbox(BaseSandbox):
     """The current incident thread's sandbox, claimed on first use. The claim carries the thread
     id as a label, so a run resumed by another worker process (after the approval card) finds the
-    same pod and the same working copy."""
+    same pod and the same working copy.
+
+    Gated: no sandbox is claimed for a thread until start_fix(app) cleared it (one remediation per
+    app across incidents), except to re-attach to the thread's existing claim after a resume."""
 
     def __init__(self):
         self._boxes = {}
+        self.cleared: set[str] = set()    # threads start_fix let through (this process)
+
+    def _gate(self, tid: str) -> str | None:
+        """Why this thread may not use a sandbox yet, or None."""
+        if tid in self.cleared or tid in self._boxes:
+            return None
+        if self._client().list_all_sandboxes(namespace=NAMESPACE, label_selector=f"{SCOPE_LABEL}={tid}"):
+            return None                   # resumed run: its sandbox exists already
+        return "no sandbox yet: call start_fix(app) first"
 
     def _client(self):
         from k8s_agent_sandbox import SandboxClient  # noqa: PLC0415 (loads kube config: not at import)
@@ -76,17 +88,27 @@ class ThreadSandbox(BaseSandbox):
         return f"{NAMESPACE}/thread-{thread_id()}"
 
     def execute(self, command: str, *, timeout: int | None = None):
+        if why := self._gate(thread_id()):
+            from deepagents.backends.protocol import ExecuteResponse  # noqa: PLC0415
+            return ExecuteResponse(output=f"ERROR: {why}", exit_code=1, truncated=False)
         return self.box().execute(command, timeout=timeout or EXEC_TIMEOUT)
 
     def upload_files(self, files):
+        if why := self._gate(thread_id()):
+            from deepagents.backends.protocol import FileUploadResponse  # noqa: PLC0415
+            return [FileUploadResponse(path=p, error=why) for p, _ in files]
         return self.box().upload_files(files)
 
     def download_files(self, paths):
+        if why := self._gate(thread_id()):
+            from deepagents.backends.protocol import FileDownloadResponse  # noqa: PLC0415
+            return [FileDownloadResponse(path=p, content=None, error=why) for p in paths]
         return self.box().download_files(paths)
 
     def release(self, tid: str) -> None:
         """Delete the thread's claim(s); the controller deletes the pod and its workspace."""
         self._boxes.pop(tid, None)
+        self.cleared.discard(tid)
         client = self._client()
         for claim in client.list_all_sandboxes(namespace=NAMESPACE, label_selector=f"{SCOPE_LABEL}={tid}"):
             client.delete_sandbox(claim, namespace=NAMESPACE)
@@ -101,6 +123,10 @@ class ReleaseSandbox(AgentMiddleware):
 
     async def aafter_agent(self, state, runtime):
         tid = thread_id()
+        try:
+            await get_client(url=api_url()).threads.update(tid, metadata={"fixing_app": None})
+        except Exception:  # noqa: BLE001 - only a hint for other incidents; status covers the rest
+            log.warning("could not clear fixing_app on %s", tid, exc_info=True)
         try:
             await asyncio.to_thread(SANDBOX.release, tid)
         except Exception:  # noqa: BLE001 (TTL deletes it anyway)
@@ -352,7 +378,7 @@ async def propose_change_pr(app: App, title: str, body: str, runtime: ToolRuntim
     except ValueError as e:
         return f"ERROR: {e}. No PR was opened."
     tid = thread_id()
-    repo, branch = PROJECT.gitops_repo, f"sre-agent/{app}-code-{tid.replace('-', '')[:8]}"
+    repo, branch = PROJECT.gitops_repo, f"sre-agent/{app}-{change_kind(app, list(contents))}-{tid.replace('-', '')[:8]}"
     if CHARTS[app].source and any(p.startswith(f"{CHARTS[app].source}/") for p in contents):
         body += (f"\n\n## After merge\nThe running image does not change by itself: build it with "
                  f"`scripts/build-image.sh {app}` and set the printed tag as `image.tag` in "
@@ -387,6 +413,49 @@ async def propose_change_pr(app: App, title: str, body: str, runtime: ToolRuntim
     return f"PR opened: {pr['html_url']}{who}"
 
 
+def change_kind(app: str, paths: list[str]) -> str:
+    """For the branch name: code (only the app's source), chart (only its chart), or change (both)."""
+    source = CHARTS[app].source
+    code = bool(source) and any(p.startswith(f"{source}/") for p in paths)
+    chart = any(p.startswith(f"{CHARTS[app].dir}/") for p in paths)
+    return "change" if code and chart else ("code" if code else "chart")
+
+
+def first_holder(own: dict, others: list[dict]) -> dict | None:
+    """Of the incidents working on the same app, the one that keeps it: the oldest. None = us."""
+    live = [t for t in others if t["thread_id"] != own["thread_id"] and t.get("status") in ("busy", "interrupted")]
+    older = [t for t in live if (t.get("created_at"), t["thread_id"]) < (own.get("created_at"), own["thread_id"])]
+    return min(older, key=lambda t: (t.get("created_at"), t["thread_id"])) if older else None
+
+
+@tool
+async def start_fix(app: App) -> str:
+    """Call FIRST, before any command or file in the sandbox. One fault often raises several alerts
+    (incidents); only one incident at a time may fix an app. Returns GO (your sandbox is unlocked)
+    or DUPLICATE (another incident is already fixing this app, or has its fix waiting for approval:
+    stop, and return that incident as your result)."""
+    tid = thread_id()
+    client = get_client(url=api_url())
+    try:
+        # ponytail: mark-then-check with "oldest incident wins"; two runs in the same second can both
+        # see each other and both yield to the older one, which is the right outcome.
+        await client.threads.update(tid, metadata={"fixing_app": app})
+        own = await client.threads.get(tid)
+        others = await client.threads.search(metadata={"fixing_app": app}, limit=20)
+        if holder := first_holder(own, others):
+            await client.threads.update(tid, metadata={"fixing_app": None})
+            slack = (holder.get("metadata") or {}).get("slack_ts")
+            await post_progress(tid, f":repeat: Already being fixed in incident `{holder['thread_id']}`"
+                                     + (f" (its Slack thread started at ts {slack})" if slack else "")
+                                     + ": no second fix from this incident.")
+            return (f"DUPLICATE: incident {holder['thread_id']} ({holder.get('status')}) is already fixing {app}. "
+                    f"Do not change anything; report that incident as your result.")
+    except Exception:  # noqa: BLE001 - fail open: check_change and the PR tool still catch duplicates
+        log.warning("start_fix lookup failed for %s", app, exc_info=True)
+    SANDBOX.cleared.add(tid)
+    return f"GO: you own the fix for {app}. Your sandbox is unlocked."
+
+
 async def pending_change_for(app: str, own: str) -> str | None:
     """Another incident whose remediation for the same app waits for approval (one fault, many alerts)."""
     try:
@@ -407,7 +476,8 @@ PROMPT = (
     "You make and prove a fix that a single Helm values change cannot: an app's code, chart "
     "templates, or several chart files. You work in your own sandbox: `execute` runs shell "
     "commands there (working directory /app/work) and the file tools read and edit its files. "
-    "Start with `git clone -q --depth 1 https://github.com/{repo}.git repo`, then follow your skill: "
+    "First call start_fix(app): on DUPLICATE stop and return that incident as your result. Then "
+    "start with `git clone -q --depth 1 https://github.com/{repo}.git repo`, then follow your skill: "
     "code-fix-pr for app code, chart-change-pr for charts. Reproduce the failure first, keep the "
     "change minimal, and call check_change(app) until it is READY before propose_change_pr. If "
     "check_change returns DUPLICATE, do not propose: return the existing fix. Return the PR URL, or "
@@ -424,7 +494,7 @@ def build_agent(kit: Kit, calls: int, sandbox=None):
     return create_deep_agent(
         model=kit.model,
         name="remediation-agent",
-        tools=[check_change, propose_change_pr],
+        tools=[start_fix, check_change, propose_change_pr],
         system_prompt=PROMPT.format(repo=PROJECT.gitops_repo),
         skills=["/agent/remediation-skills/"],
         middleware=[*kit.middleware(calls), HideTools({"task"}), Progress(), ReleaseSandbox()],
