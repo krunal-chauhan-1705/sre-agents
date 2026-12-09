@@ -745,6 +745,8 @@ def test_remediation_pr_pauses_for_human_with_the_checked_change(monkeypatch, wo
     async def no_pending(*_a):
         return None
     monkeypatch.setattr(rm, "pending_change_for", no_pending)
+    from sre_agent.plugins import image_build
+    monkeypatch.setattr(image_build, "guard", lambda *_a, **_k: None)      # its own test below
     (workcopy / "src/voyager/app.py").write_text("def journey(r):\n    return r.get('pulse_rate')\n")
     change_id = rm.snapshot(box)["change_id"]
     graph = make_graph(
@@ -910,3 +912,23 @@ def test_image_build_needs_remediation():
     from sre_agent.project import PROJECT
     with pytest.raises(ValueError, match="needs plugin remediation"):
         image_build.plugin(replace(PROJECT, plugins={"image_build": {"enabled": True}}), {})
+
+
+def test_a_guard_turns_a_ready_check_into_failed_before_any_card():
+    """The image-tag rule must bite at check_change, not only after a human approved the card."""
+    from types import SimpleNamespace
+    from langchain_core.messages import ToolMessage
+    from sre_agent.plugins import Extension, PrGuards
+    ext = Extension(pr_guard=lambda messages, args: "set image.tag first" if args.get("app") == "voyager" else None)
+    mw = PrGuards("propose_change_pr", [ext], check_tool="check_change")
+    ready = "READY (change 0123456789ab)\nFiles: M src/voyager/app.py\nDiff:\n+x"
+
+    async def handler(_req):
+        return ToolMessage(content=ready, tool_call_id="c", name="check_change")
+    call = SimpleNamespace(tool_call={"name": "check_change", "id": "c", "args": {"app": "voyager"}}, state={"messages": []})
+    out = asyncio.run(mw.awrap_tool_call(call, handler))
+    assert out.content.startswith("FAILED (change 0123456789ab): set image.tag first") and "Files:" in out.content
+    from sre_agent.plugins.remediation import checked_id
+    assert checked_id(out.content) is None                               # propose_change_pr will refuse it
+    call.tool_call["args"] = {"app": "pulsar"}
+    assert asyncio.run(mw.awrap_tool_call(call, handler)).content == ready   # guard has nothing to say

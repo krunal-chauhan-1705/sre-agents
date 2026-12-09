@@ -506,8 +506,10 @@ PROMPT = (
     "start with `git clone -q --depth 1 https://github.com/{repo}.git repo`, then follow your skill: "
     "code-fix-pr for app code, chart-change-pr for charts. Reproduce the failure first, keep the "
     "change minimal, and call check_change(app) until it is READY before propose_change_pr. If "
-    "check_change returns DUPLICATE, do not propose: return the existing fix. Return the PR URL, or "
-    "the reason no PR was opened."
+    "check_change returns DUPLICATE, do not propose: return the existing fix. The checks of "
+    "check_change and propose_change_pr are rules: when one asks for a change (e.g. an image tag), "
+    "make it, even if the task description said to touch fewer files; never stop with a working fix "
+    "and no PR over such a detail. Return the PR URL, or the reason no PR was opened."
 )
 
 
@@ -527,7 +529,8 @@ def build_agent(kit: Kit, calls: int, sandbox=None):
         tools=[start_fix, *(t for e in extensions for t in e.tools), check_change, propose_change_pr],
         system_prompt=PROMPT.format(repo=PROJECT.gitops_repo) + "".join(e.prompt for e in extensions),
         skills=["/agent/remediation-skills/"],
-        middleware=[*kit.middleware(calls), HideTools({"task"}), Progress(), PrGuards("propose_change_pr", extensions),
+        middleware=[*kit.middleware(calls), HideTools({"task"}), Progress(),
+                    PrGuards("propose_change_pr", extensions, check_tool="check_change"),
                     ReleaseSandbox()],
         backend=CompositeBackend(default=sandbox or SANDBOX,
                                  routes={"/agent/": StoreBackend(namespace=lambda _rt: kit.context_ns)}),
@@ -548,7 +551,7 @@ def plugin(project_, settings: dict) -> Plugin:
                             f"({apps}). Works in a sandbox pod: reproduces the failure, fixes it, runs "
                             "the tests and opens a PR after human approval. Give it the app, the evidence "
                             "(error/stack trace lines, failing endpoint or rendered field), the suspect "
-                            "commit and files."),
+                            "commit and files." + "".join(e.description for e in kit.extensions.get(NAME, []))),
             "runnable": build_agent(kit, settings.get("calls", 35)),
         }
 

@@ -183,4 +183,6 @@ def plugin(project, settings: dict) -> Plugin:
     if "remediation" not in project.enabled_plugins:
         raise ValueError("plugin image_build needs plugin remediation (it extends remediation-agent)")
     return Plugin(name="image_build", extends={NAME: Extension(
-        tools=[build_image], prompt=PROMPT_STEP, card_line=card_line, pr_guard=guard)})
+        tools=[build_image], prompt=PROMPT_STEP, card_line=card_line, pr_guard=guard,
+        description=(" For a code fix it also builds the app image and sets the chart's image.tag to it,"
+                     " so its PR touches the code AND the chart's values file: don't restrict it to code."))})

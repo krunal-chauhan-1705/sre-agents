@@ -43,6 +43,7 @@ class Extension:
     """A plugin's additions to a core subagent (e.g. helm-repair-agent)."""
     tools: list = field(default_factory=list)
     prompt: str = ""                                     # appended to its workflow sentence
+    description: str = ""                                # appended to its description (what the main agent reads)
     card_line: Callable[[list, dict], str] | None = None # (messages, tool args) -> a line on the approval card
     pr_guard: Callable[[list, dict], str | None] | None = None  # (messages, tool args) -> why no PR, or None
 
@@ -70,24 +71,36 @@ def load(project) -> list[Plugin]:
 
 class PrGuards(AgentMiddleware):
     """The plugins' PR guards for a PR tool (e.g. vcluster_test: a change that FAILED its test never
-    becomes a PR), checked when the tool runs, i.e. after the human approved."""
+    becomes a PR), checked when the tool runs, i.e. after the human approved. With `check_tool`, the
+    same guards also run when that check says READY, and turn it into FAILED: the agent fixes what
+    a guard wants BEFORE a human sees a card, instead of after approving it."""
 
-    def __init__(self, tool: str, extensions: list):
+    def __init__(self, tool: str, extensions: list, check_tool: str | None = None):
         super().__init__()
-        self.tool = tool
+        self.tool, self.check_tool = tool, check_tool
         self.guards = [e.pr_guard for e in extensions if e.pr_guard]
 
-    async def awrap_tool_call(self, request, handler):
+    async def _why(self, request) -> str | None:
         import asyncio  # noqa: PLC0415
+        state = request.state
+        messages = state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
+        args = request.tool_call.get("args") or {}
+        for guard in self.guards:   # guards may do blocking I/O (e.g. look into the sandbox)
+            if why := await asyncio.to_thread(guard, messages, args):
+                return why
+        return None
+
+    async def awrap_tool_call(self, request, handler):
         from langchain_core.messages import ToolMessage  # noqa: PLC0415
         tc = request.tool_call
-        if tc.get("name") == self.tool:
-            state = request.state
-            messages = state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
-            for guard in self.guards:   # guards may do blocking I/O (e.g. look into the sandbox)
-                if why := await asyncio.to_thread(guard, messages, tc.get("args") or {}):
-                    return ToolMessage(content=f"No PR opened: {why}", tool_call_id=tc["id"], name=tc["name"])
-        return await handler(request)
+        if tc.get("name") == self.tool and (why := await self._why(request)):
+            return ToolMessage(content=f"No PR opened: {why}", tool_call_id=tc["id"], name=tc["name"])
+        msg = await handler(request)
+        content = getattr(msg, "content", "")
+        if tc.get("name") == self.check_tool and isinstance(content, str) and content.startswith("READY") \
+                and (why := await self._why(request)):
+            msg.content = "FAILED" + content.removeprefix("READY").split("\n", 1)[0] + f": {why}\n" + content.split("\n", 1)[-1]
+        return msg
 
 
 class HideTools(AgentMiddleware):
