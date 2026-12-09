@@ -17,13 +17,14 @@ src/sre_agent/                 THE HARNESS (shared by every project)
   notify.py                    where updates go (the notifier plugins), /progress from the worker
   webhook.py                   the API server's routes: /alertmanager, /agent-events, /progress (+ plugins')
   project.py                   loads the project from SRE_PROJECT_DIR (the chart mounts it at /project)
-  helm.py github.py            shared helpers (offline helm render/diff, GitHub API)
+  helm.py github.py k8s.py     shared helpers (offline helm render/diff, GitHub API, one-shot Jobs)
   context/                     AGENTS.md + memory/*.md (core memory), skills/, *-skills/ (subagents)
   plugins/                     OPTIONAL features
     __init__.py                the Plugin contract (tools, subagents, extensions, notifier, routes)
     slack/                     notifier: incident threads, approval cards, progress (else: Chat UI)
     vcluster_test/             extends helm-repair-agent: install the change in a throwaway vcluster first
     remediation/               remediation-agent: code / templates / several files, in an agent-sandbox pod
+    image_build/               extends remediation-agent: build_image (Kaniko Job -> registry), the PR ships that tag
 tests/                         no network, fake model; tests/project/ = a project fixture (sre-demo)
 deploy/chat-ui/Dockerfile      Agent Chat UI for assistant sre_agent
 ```

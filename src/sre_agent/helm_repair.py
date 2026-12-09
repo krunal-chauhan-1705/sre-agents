@@ -17,9 +17,7 @@ import re
 
 import httpx
 import yaml
-from langchain.agents.middleware import AgentMiddleware
 from langchain.tools import tool
-from langchain_core.messages import ToolMessage
 from langgraph.config import get_config
 from langgraph_sdk import get_client
 
@@ -27,7 +25,7 @@ from sre_agent import project
 from sre_agent.github import GITHUB_API, add_reviewers, github_headers
 from sre_agent.helm import rendered_change
 from sre_agent.notify import api_url
-from sre_agent.plugins import Extension, Kit
+from sre_agent.plugins import Extension, Kit, PrGuards
 from sre_agent.project import CHARTS, PROJECT, App
 
 log = logging.getLogger(__name__)
@@ -214,24 +212,6 @@ async def propose_fix_pr(app: App, file_path: str, new_content: str, title: str,
     return f"PR opened: {pr['html_url']}{who}"
 
 
-class PrGuards(AgentMiddleware):
-    """The plugins' PR guards (e.g. vcluster_test: a change that FAILED its test never becomes a
-    PR), checked when propose_fix_pr runs, i.e. after the human approved."""
-
-    def __init__(self, extensions: list[Extension]):
-        super().__init__()
-        self.guards = [e.pr_guard for e in extensions if e.pr_guard]
-
-    async def awrap_tool_call(self, request, handler):
-        tc = request.tool_call
-        if tc.get("name") == "propose_fix_pr":
-            messages = (request.state or {}).get("messages") if isinstance(request.state, dict) else getattr(request.state, "messages", None)
-            for guard in self.guards:
-                if why := guard(messages, tc.get("args") or {}):
-                    return ToolMessage(content=f"No PR opened: {why}", tool_call_id=tc["id"], name=tc["name"])
-        return await handler(request)
-
-
 def subagent(kit: Kit, extensions: list[Extension]) -> dict:
     from deepagents import FilesystemPermission  # noqa: PLC0415
     from sre_agent.gitops import chart_values  # noqa: PLC0415
@@ -244,7 +224,7 @@ def subagent(kit: Kit, extensions: list[Extension]) -> dict:
                         "comes from, and the evidence. A human approves the PR."),
         "system_prompt": PROMPT.format(steps="".join(e.prompt for e in extensions)),
         "model": kit.model,
-        "middleware": [*kit.middleware(int(PROJECT.section("helm_repair").get("calls", 15))), PrGuards(extensions)],
+        "middleware": [*kit.middleware(int(PROJECT.section("helm_repair").get("calls", 15))), PrGuards("propose_fix_pr", extensions)],
         "tools": [chart_values, validate_fix_tool, *(t for e in extensions for t in e.tools), propose_fix_pr],
         "skills": ["/agent/helm-repair-skills/"],
         # A subagent's permissions REPLACE the parent's: read-only except its scratch drafts.

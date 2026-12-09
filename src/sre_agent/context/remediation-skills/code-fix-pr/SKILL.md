@@ -40,7 +40,22 @@ type and message). A fix without a failing test first is a guess.
 - Optional, for request-level proof: start the app in the background (`python app.py &`), call
   the endpoint with `curl`, then stop it.
 
-## 4. Check, then propose
+## 4. Build and prove it runs (only if you have the `build_image` tool)
+
+Unit tests do not show that the app starts, reads its config or serves the failing request.
+1. `build_image(<app>)` -> `BUILT <image>:<tag>` (or the build log on FAILED: fix and retry).
+2. In your working copy set the chart's `image.tag` to `<tag>` (the chart's values file; keep
+   `image.repository`). The PR then ships exactly the image you tested.
+3. Install it into the vcluster: `helm upgrade --install <app> repo/<chart dir> -n <namespace>
+   --create-namespace --wait --timeout 180s` (KUBECONFIG already points at the vcluster).
+4. Call the endpoint from the evidence inside the vcluster, e.g.
+   `kubectl -n <namespace> run probe --rm -i --restart=Never --image=curlimages/curl -- -s -o /dev/null -w "%{http_code}" http://<service>:<port>/<path>`
+   (the service and port are in the chart). Expect a 2xx.
+5. `kubectl -n <namespace> logs deploy/<app> --tail=50`: no tracebacks or errors from your call.
+6. `helm uninstall <app> -n <namespace>`, pass or fail. Report the status code and what the
+   logs showed in the PR body (`## vcluster test`).
+
+## 5. Check, then propose
 
 1. Run all the app's tests: every test passes, including your new one.
 2. `check_change(<app>)`: it runs the tests itself and returns READY with the diff, or what
@@ -69,6 +84,9 @@ Title: `fix(<app>): <what the fix does>`
 
 ## Tests
 <pytest summary line after the fix>
+
+## vcluster test
+<image tag, helm install result, the endpoint's status code, errors in the logs or "none">
 ```
 
 The tool adds an "After merge" section: a code change only reaches the cluster once a human

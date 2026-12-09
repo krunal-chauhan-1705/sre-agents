@@ -163,9 +163,13 @@ def build_agent(model, fix_model, tools: list, fallbacks: list = (), enabled: li
     startup; `enabled` = the project's plugins (default: load them)."""
     enabled = plugins.load(PROJECT) if enabled is None else enabled
     fallback = [Fallback(fallbacks[0])] if fallbacks else []  # ponytail: first fallback only
-    kit = Kit(model=fix_model, fallback=fallback, deadline=ModelDeadline, context_ns=CONTEXT_NS)
-    extensions = [p.extends[helm_repair.NAME] for p in enabled if helm_repair.NAME in p.extends]
-    subagents = [helm_repair.subagent(kit, extensions), *(make(kit) for p in enabled for make in p.subagents)]
+    extensions: dict[str, list] = {}
+    for p in enabled:
+        for name, ext in p.extends.items():
+            extensions.setdefault(name, []).append(ext)
+    kit = Kit(model=fix_model, fallback=fallback, deadline=ModelDeadline, context_ns=CONTEXT_NS, extensions=extensions)
+    subagents = [helm_repair.subagent(kit, extensions.get(helm_repair.NAME, [])),
+                 *(make(kit) for p in enabled for make in p.subagents)]
     routes = {"/agent/": StoreBackend(namespace=lambda _rt: CONTEXT_NS),
               "/memories/": StoreBackend(namespace=lambda _rt: MEMORY_NS),
               **gitops.backend_route()}

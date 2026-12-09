@@ -31,6 +31,7 @@ class Kit:
     fallback: list                      # [Fallback middleware] or []
     deadline: type                      # per-call wall-clock cap middleware
     context_ns: tuple                   # Store namespace of /agent/
+    extensions: dict = field(default_factory=dict)   # subagent name -> [Extension] from the plugins
 
     def middleware(self, calls: int) -> list:
         """Call cap, fallback model, per-call deadline: every agent's cost guardrails."""
@@ -65,6 +66,28 @@ def load(project) -> list[Plugin]:
         module = importlib.import_module(name if "." in name else f"{__name__}.{name}")
         plugins.append(module.plugin(project, settings))
     return plugins
+
+
+class PrGuards(AgentMiddleware):
+    """The plugins' PR guards for a PR tool (e.g. vcluster_test: a change that FAILED its test never
+    becomes a PR), checked when the tool runs, i.e. after the human approved."""
+
+    def __init__(self, tool: str, extensions: list):
+        super().__init__()
+        self.tool = tool
+        self.guards = [e.pr_guard for e in extensions if e.pr_guard]
+
+    async def awrap_tool_call(self, request, handler):
+        import asyncio  # noqa: PLC0415
+        from langchain_core.messages import ToolMessage  # noqa: PLC0415
+        tc = request.tool_call
+        if tc.get("name") == self.tool:
+            state = request.state
+            messages = state.get("messages") if isinstance(state, dict) else getattr(state, "messages", None)
+            for guard in self.guards:   # guards may do blocking I/O (e.g. look into the sandbox)
+                if why := await asyncio.to_thread(guard, messages, tc.get("args") or {}):
+                    return ToolMessage(content=f"No PR opened: {why}", tool_call_id=tc["id"], name=tc["name"])
+        return await handler(request)
 
 
 class HideTools(AgentMiddleware):

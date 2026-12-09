@@ -1,5 +1,6 @@
 """Pure-function and wiring tests. No network, no real model (BUD-01)."""
 import asyncio
+import re
 import json
 import shutil
 
@@ -644,7 +645,7 @@ def test_verdict_from_history_gates_and_labels_the_card(monkeypatch, repo):
     from types import SimpleNamespace
     call = SimpleNamespace(tool_call={"name": "propose_fix_pr", "id": "p1", "args": {**args, "title": "t", "body": "b"}},
                            state={"messages": history("FAILED in 9s\nboom")})
-    out = asyncio.run(tools.PrGuards([ext]).awrap_tool_call(call, None))   # refused before the tool runs
+    out = asyncio.run(tools.PrGuards("propose_fix_pr", [ext]).awrap_tool_call(call, None))   # refused before the tool runs
     assert out.content.startswith("No PR opened: this exact change FAILED its vcluster test")
 
 
@@ -863,3 +864,49 @@ def test_branch_names_say_what_changed():
     assert change_kind("voyager", ["src/voyager/app.py"]) == "code"
     assert change_kind("pulsar", ["charts/apps/pulsar/templates/deployment.yaml"]) == "chart"
     assert change_kind("voyager", ["src/voyager/app.py", "charts/apps/voyager/values.yaml"]) == "change"
+
+
+def test_image_tag_names_the_source_exactly(workcopy):
+    from sre_agent.plugins.image_build import source_tag
+    box = LocalBox(workcopy.parent)
+    tag = source_tag(box, "voyager")
+    assert re.fullmatch(r"src-[0-9a-f]{12}", tag)
+    (workcopy / "src/voyager/__pycache__").mkdir(exist_ok=True)
+    (workcopy / "src/voyager/__pycache__/x.pyc").write_bytes(b"\x00")
+    assert source_tag(box, "voyager") == tag                       # caches don't change the image
+    (workcopy / "src/voyager/app.py").write_text("def journey(r):\n    return 1\n")
+    assert source_tag(box, "voyager") != tag                       # code does
+
+
+def test_kaniko_job_is_fixed_and_unprivileged():
+    from sre_agent.plugins.image_build import job_manifests
+    cm, job = job_manifests("build-voyager-x", "voyager", "src-0123456789ab", b"tgz")
+    spec = job["spec"]["template"]["spec"]
+    args = spec["containers"][0]["args"]
+    assert "--destination=registry.registry.svc.cluster.local:5000/voyager:src-0123456789ab" in args
+    assert spec["automountServiceAccountToken"] is False and "privileged" not in str(spec)
+    assert cm["binaryData"]["context.tar.gz"] == "dGd6"            # base64 of the context
+
+
+def test_code_change_ships_only_with_its_own_image(workcopy):
+    from langchain_core.messages import ToolMessage
+    from sre_agent.plugins.image_build import guard, source_tag
+    box = LocalBox(workcopy.parent)
+    args = {"app": "voyager", "title": "t", "body": "b"}
+    assert guard([], args, box) is None                              # nothing changed: nothing to build
+    (workcopy / "src/voyager/app.py").write_text("def journey(r):\n    return r.get('pulse_rate')\n")
+    assert "no image was built" in guard([], args, box)
+    tag = source_tag(box, "voyager")
+    built = [ToolMessage(content=f"BUILT localhost:5000/voyager:{tag}", tool_call_id="b1", name="build_image")]
+    assert "set image.tag" in guard(built, args, box)                # built, but the chart still has the old tag
+    (workcopy / "charts/apps/voyager/values.yaml").write_text(f'image:\n  tag: "{tag}"\n')
+    assert source_tag(box, "voyager") == tag                         # the chart edit doesn't change the code's tag
+    assert guard(built, args, box) is None
+
+
+def test_image_build_needs_remediation():
+    from dataclasses import replace
+    from sre_agent.plugins import image_build
+    from sre_agent.project import PROJECT
+    with pytest.raises(ValueError, match="needs plugin remediation"):
+        image_build.plugin(replace(PROJECT, plugins={"image_build": {"enabled": True}}), {})

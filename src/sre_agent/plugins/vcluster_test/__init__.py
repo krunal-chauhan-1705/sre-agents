@@ -24,7 +24,7 @@ import yaml
 from langchain.tools import tool
 from langgraph.config import get_config
 
-from sre_agent import project
+from sre_agent import k8s, project
 from sre_agent.helm import _helm_template, _objects
 from sre_agent.notify import post_progress
 from sre_agent.project import CHARTS, PROJECT, App
@@ -38,8 +38,6 @@ KUBECONFIG_SECRET = SETTINGS.get("kubeconfig_secret", "vc-sbx")      # written b
 IMAGE = SETTINGS.get("image", "alpine/k8s:1.30.14")                  # kubectl + helm
 HELM_TIMEOUT = 180                                 # helm --wait, seconds
 JOB_DEADLINE = 300                                 # whole Job, seconds
-K8S = "https://kubernetes.default.svc"
-SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 PROMETHEUS = SETTINGS.get("prometheus_url")   # to see which Secrets/ConfigMaps exist (fixtures); unset = none
 
 # Fixed test script (sh). Args: release namespace chart_dir helm_timeout
@@ -194,13 +192,6 @@ def slack_text(stage: str, app: str, file_path: str, status: str = "", seconds=N
     return f":warning: *vcluster test could not run* ({details[:300]}); the fix will be marked NOT TESTED on the approval card."
 
 
-async def _k8s(c: httpx.AsyncClient, method: str, path: str, **kw):
-    r = await c.request(method, f"{K8S}{path}", **kw)
-    if r.status_code >= 400:
-        raise RuntimeError(f"{method} {path}: {r.status_code} {r.text[:200]}")
-    return r
-
-
 async def _existing(namespace: str) -> set[tuple[str, str]]:
     """Secret/ConfigMap names in the real namespace, from kube-state-metrics (names only)."""
     found: set[tuple[str, str]] = set()
@@ -235,37 +226,13 @@ async def run_test(app: str, file_path: str, new_content: str) -> dict:
         existing = set()
     name = f"test-{app}-{int(time.time())}"
     cm, job = job_manifests(name, app, chart_dir, namespace, tgz, fixtures_yaml(namespace, secrets, configmaps, existing))
-    headers = {"Authorization": f"Bearer {(SA / 'token').read_text().strip()}"}
-    async with httpx.AsyncClient(verify=str(SA / "ca.crt"), headers=headers, timeout=30) as c:
-        running = (await _k8s(c, "GET", f"/apis/batch/v1/namespaces/{NAMESPACE}/jobs",
-                              params={"labelSelector": "app.kubernetes.io/managed-by=sre-agent"})).json()["items"]
-        if any((j.get("status") or {}).get("active") for j in running):
+    async with k8s.client() as c:
+        if await k8s.active_jobs(c, NAMESPACE, "app.kubernetes.io/managed-by=sre-agent"):
             return {"status": "UNAVAILABLE", "seconds": None, "details": "another vcluster test is running"}
-        await _k8s(c, "POST", f"/api/v1/namespaces/{NAMESPACE}/configmaps", json=cm)
-        try:
-            await _k8s(c, "POST", f"/apis/batch/v1/namespaces/{NAMESPACE}/jobs", json=job)
-            deadline = time.monotonic() + JOB_DEADLINE + 30
-            while time.monotonic() < deadline:
-                st = (await _k8s(c, "GET", f"/apis/batch/v1/namespaces/{NAMESPACE}/jobs/{name}")).json().get("status") or {}
-                if st.get("succeeded") or st.get("failed"):
-                    break
-                await asyncio.sleep(5)
-            pods = (await _k8s(c, "GET", f"/api/v1/namespaces/{NAMESPACE}/pods",
-                               params={"labelSelector": f"job-name={name}"})).json()["items"]
-            logs = ""
-            if pods:
-                r = await c.get(f"{K8S}/api/v1/namespaces/{NAMESPACE}/pods/{pods[0]['metadata']['name']}/log")
-                logs = r.text if r.status_code < 400 else ""
-            status, seconds = parse_result(logs)
-            details = excerpt(logs) if logs else "the test Job produced no output (not scheduled, image pull or quota?)"
-            return {"status": status, "seconds": seconds, "details": details}
-        finally:
-            for kind, path in (("job", f"/apis/batch/v1/namespaces/{NAMESPACE}/jobs/{name}"),
-                               ("configmap", f"/api/v1/namespaces/{NAMESPACE}/configmaps/{name}")):
-                try:
-                    await c.delete(f"{K8S}{path}", params={"propagationPolicy": "Background"})
-                except Exception:  # noqa: BLE001
-                    log.warning("could not delete test %s %s", kind, name)
+        _ok, logs = await k8s.run_job(c, NAMESPACE, cm, job, JOB_DEADLINE + 30)
+    status, seconds = parse_result(logs)
+    details = excerpt(logs) if logs else "the test Job produced no output (not scheduled, image pull or quota?)"
+    return {"status": status, "seconds": seconds, "details": details}
 
 
 def _get(m, key):

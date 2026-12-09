@@ -30,3 +30,9 @@ plugins:
     image: alpine/k8s:1.30.14
     prometheus_url: http://prometheus-server.o11y.svc.cluster.local
   remediation: {enabled: true, calls: 35, namespace: agent-sandboxes, warmpool: sre-code}
+  image_build:
+    enabled: true
+    namespace: image-builds
+    kaniko_image: gcr.io/kaniko-project/executor:v1.23.2
+    push_registry: registry.registry.svc.cluster.local:5000
+    pull_registry: localhost:5000

@@ -27,7 +27,7 @@ from langgraph_sdk import get_client
 
 from sre_agent.github import GITHUB_API, add_reviewers, github_headers
 from sre_agent.helm import rendered_changes
-from sre_agent.plugins import HideTools, Kit, Plugin
+from sre_agent.plugins import HideTools, Kit, Plugin, PrGuards
 from sre_agent.notify import api_url, post_progress
 from sre_agent.project import CHARTS, PROJECT, App
 
@@ -199,6 +199,13 @@ def _run(box, command: str) -> str:
     return r.output
 
 
+def stage(box, repo: str | None = None) -> None:
+    """`git add -A` of the working copy, never staging test caches (they are never part of a fix)."""
+    q = shlex.quote(repo or REPO)
+    _run(box, f"grep -qx '__pycache__/' {q}/.git/info/exclude 2>/dev/null || "
+              f"printf '__pycache__/\\n*.pyc\\n.pytest_cache/\\n' >> {q}/.git/info/exclude; git -C {q} add -A")
+
+
 def snapshot(box, repo: str | None = None) -> dict:
     """The working copy's change vs its checkout: files, patch, a change id over the patch."""
     repo = repo or REPO
@@ -206,9 +213,7 @@ def snapshot(box, repo: str | None = None) -> dict:
     r = box.execute(f"test -d {q}/.git")
     if r.exit_code != 0:
         raise ValueError(f"no git checkout at {repo}: clone the repo there first")
-    # test runs leave caches behind; they are never part of a fix
-    _run(box, f"grep -qx '__pycache__/' {q}/.git/info/exclude 2>/dev/null || "
-              f"printf '__pycache__/\\n*.pyc\\n.pytest_cache/\\n' >> {q}/.git/info/exclude; git -C {q} add -A")
+    stage(box, repo)
     names = _run(box, f"git -C {q} diff --cached --name-status --no-renames")
     files = [tuple(line.split("\t", 1)) for line in names.splitlines() if "\t" in line]
     return {
@@ -308,14 +313,34 @@ def checked_id(text: str | None) -> str | None:
     return m.group(1) if m else None
 
 
-def describe_change(tool_call, state, runtime) -> str:
-    """HITL description: the last check_change result (diff, test and schema results), so what the
-    human approves is the checked change, not the model's summary. No sandbox calls here."""
+def last_install(messages) -> str | None:
+    """The card line for the agent's last `helm install` into the vcluster from the sandbox, if any."""
+    calls = {}
+    for m in messages or []:
+        for tc in (getattr(m, "tool_calls", None) or (m.get("tool_calls") if isinstance(m, dict) else None) or []):
+            if tc.get("name") == "execute" and HELM_INSTALL.search((tc.get("args") or {}).get("command", "")):
+                calls[tc.get("id")] = tc["args"]["command"]
+    for m in reversed(messages or []):
+        cid = getattr(m, "tool_call_id", None) or (m.get("tool_call_id") if isinstance(m, dict) else None)
+        if cid in calls:
+            content = getattr(m, "content", None) or (m.get("content") if isinstance(m, dict) else "")
+            summary = install_summary(calls[cid], content if isinstance(content, str) else str(content))
+            return summary.split("\n", 1)[0] if summary else None
+    return None
+
+
+def describe_change(tool_call, state, runtime, extensions: list = ()) -> str:
+    """HITL description: the plugins' card lines, the last vcluster install, then the last
+    check_change result (diff, test and schema results), so what the human approves is the checked
+    change, not the model's summary. No sandbox calls here."""
     a = tool_call["args"]
-    text = last_check((state or {}).get("messages"))
+    messages = (state or {}).get("messages")
+    text = last_check(messages)
     status = text if checked_id(text) else ("NOT CHECKED: the tool will refuse; ask for check_change first."
                                            if text is None else f"CHECKS DID NOT PASS (the tool will refuse):\n{text}")
-    return (f"Open a PR on {PROJECT.gitops_repo}: {a.get('title', '')}\n\n{status}")
+    lines = [e.card_line(messages, a) for e in extensions if e.card_line] + [last_install(messages)]
+    head = "".join(f"{line}\n" for line in lines if line)
+    return f"{head}{chr(10) if head else ''}Open a PR on {PROJECT.gitops_repo}: {a.get('title', '')}\n\n{status}"
 
 
 # --- GitHub side ---
@@ -379,7 +404,8 @@ async def propose_change_pr(app: App, title: str, body: str, runtime: ToolRuntim
         return f"ERROR: {e}. No PR was opened."
     tid = thread_id()
     repo, branch = PROJECT.gitops_repo, f"sre-agent/{app}-{change_kind(app, list(contents))}-{tid.replace('-', '')[:8]}"
-    if CHARTS[app].source and any(p.startswith(f"{CHARTS[app].source}/") for p in contents):
+    code_only = change_kind(app, list(contents)) == "code"   # chart untouched: the image tag was not bumped
+    if code_only:
         body += (f"\n\n## After merge\nThe running image does not change by itself: build it with "
                  f"`scripts/build-image.sh {app}` and set the printed tag as `image.tag` in "
                  f"`{CHARTS[app].dir}/values.yaml`.")
@@ -485,24 +511,29 @@ PROMPT = (
 )
 
 
+NAME = "remediation-agent"
+
+
 def build_agent(kit: Kit, calls: int, sandbox=None):
     """Its own deep agent (a subagent spec cannot have its own backend): the default backend is the
     thread's sandbox pod, so `execute` and the file tools work there; skills come from the Store.
     No `task` tool: a general-purpose sub-subagent on the same sandbox is cost without benefit."""
     from deepagents import FilesystemPermission, create_deep_agent  # noqa: PLC0415
     from deepagents.backends import CompositeBackend, StoreBackend  # noqa: PLC0415
+    extensions = kit.extensions.get(NAME, [])   # e.g. image_build: build_image + its step, card line, PR guard
     return create_deep_agent(
         model=kit.model,
-        name="remediation-agent",
-        tools=[start_fix, check_change, propose_change_pr],
-        system_prompt=PROMPT.format(repo=PROJECT.gitops_repo),
+        name=NAME,
+        tools=[start_fix, *(t for e in extensions for t in e.tools), check_change, propose_change_pr],
+        system_prompt=PROMPT.format(repo=PROJECT.gitops_repo) + "".join(e.prompt for e in extensions),
         skills=["/agent/remediation-skills/"],
-        middleware=[*kit.middleware(calls), HideTools({"task"}), Progress(), ReleaseSandbox()],
+        middleware=[*kit.middleware(calls), HideTools({"task"}), Progress(), PrGuards("propose_change_pr", extensions),
+                    ReleaseSandbox()],
         backend=CompositeBackend(default=sandbox or SANDBOX,
                                  routes={"/agent/": StoreBackend(namespace=lambda _rt: kit.context_ns)}),
         permissions=[FilesystemPermission(operations=["write"], paths=["/agent/**"], mode="deny")],
         interrupt_on={"propose_change_pr": {"allowed_decisions": ["approve", "edit", "reject"],
-                                            "description": describe_change}},
+                                            "description": lambda tc, state, rt: describe_change(tc, state, rt, extensions)}},
     )
 
 
@@ -511,7 +542,7 @@ def plugin(project_, settings: dict) -> Plugin:
 
     def subagent(kit: Kit) -> dict:
         return {
-            "name": "remediation-agent",
+            "name": NAME,
             "description": ("Use when one values change cannot fix it: a bug in an app's code, a chart "
                             "template, several chart files, or a chart upgrade, of a fixable chart "
                             f"({apps}). Works in a sandbox pod: reproduces the failure, fixes it, runs "
