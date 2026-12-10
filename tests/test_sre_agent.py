@@ -932,3 +932,13 @@ def test_a_guard_turns_a_ready_check_into_failed_before_any_card():
     assert checked_id(out.content) is None                               # propose_change_pr will refuse it
     call.tool_call["args"] = {"app": "pulsar"}
     assert asyncio.run(mw.awrap_tool_call(call, handler)).content == ready   # guard has nothing to say
+
+
+def test_every_skill_has_valid_frontmatter():
+    """Deep Agents silently SKIPS a skill whose frontmatter is not valid YAML (gitops-repo-map was
+    skipped for 10 days: an unquoted ': ' in its description)."""
+    from sre_agent.agent import CONTEXT_DIR
+    for f in CONTEXT_DIR.rglob("SKILL.md"):
+        meta = yaml.safe_load(f.read_text().split("---")[1])
+        assert meta["name"] == f.parent.name, f
+        assert isinstance(meta["description"], str) and len(meta["description"]) > 40, f

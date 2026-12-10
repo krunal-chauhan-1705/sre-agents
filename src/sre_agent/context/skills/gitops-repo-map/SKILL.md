@@ -1,6 +1,6 @@
 ---
 name: gitops-repo-map
-description: How to find, live in the GitOps checkout (/gitops/), which ArgoCD app, Helm chart, values file and key path control a workload, and where a value's known-good setting comes from. Nothing is listed here: you discover it. Use before reading or changing any chart value.
+description: "How to find, live in the GitOps checkout (/gitops/), which ArgoCD app, Helm chart, values file and key path control a workload, and where a value's known-good setting comes from. Nothing is listed here: you discover it. Use before reading or changing any chart value."
 ---
 
 # Find where a setting lives (discover, never assume)
